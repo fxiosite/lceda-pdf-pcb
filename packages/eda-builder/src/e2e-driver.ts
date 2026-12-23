@@ -1,3 +1,5 @@
+import { cp, mkdir, stat } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateDesignSpec, type DesignSpec } from '@pdf2eda/spec-schema';
@@ -17,6 +19,10 @@ export interface E2EBuildOptions {
   generateEprj3?: boolean;
   /** If true, invokes LCEDA-Pro built-in auto-router (can take 2-5 min on dense boards) */
   autoRoute?: boolean;
+  /** Destination directory to archive the generated .eprj3 project folder into */
+  archiveDir?: string;
+  /** If true, opens the archived .eprj3 in a visible LCEDA-Pro GUI window after build */
+  openGui?: boolean;
 }
 
 export interface SchBuildRawResult {
@@ -50,11 +56,45 @@ export interface PcbBuildRawResult {
 export interface E2EBuildSummary {
   ok: boolean;
   projectPath?: string;
+  archivedProjectDir?: string;
+  archivedEprj3File?: string;
   libGate: LibGateReport;
   schBuild?: SchBuildRawResult;
   pcbBuild?: PcbBuildRawResult;
   placementPlan: ModularPlacementPlan;
   handoffMarkdown: string;
+}
+
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await stat(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveGeneratedProjectDir(
+  schBuild?: SchBuildRawResult,
+  explicitPath?: string,
+): Promise<string | undefined> {
+  if (schBuild?.project?.path && (await pathExists(schBuild.project.path))) {
+    return schBuild.project.path;
+  }
+  if (schBuild?.project?.friendlyName) {
+    const defaultDir = path.join(
+      os.homedir(),
+      'Documents',
+      'LCEDA-Pro',
+      'projects',
+      schBuild.project.friendlyName,
+    );
+    if (await pathExists(defaultDir)) return defaultDir;
+  }
+  if (explicitPath && (await pathExists(explicitPath))) {
+    return path.dirname(explicitPath);
+  }
+  return undefined;
 }
 
 /**
@@ -145,7 +185,28 @@ export async function runE2EBuild(
 
   const checklist = buildGate2HandoffChecklist(spec);
   const handoffMarkdown = renderGate2HandoffMarkdown(spec, checklist, placementPlan);
-  const resolvedProjectPath = sessionResult.schBuild?.project?.path ?? options.projectPath;
+  const sourceProjectDir = await resolveGeneratedProjectDir(sessionResult.schBuild, options.projectPath);
+
+  let archivedProjectDir: string | undefined;
+  let archivedEprj3File: string | undefined;
+
+  if (sourceProjectDir && options.archiveDir) {
+    await mkdir(options.archiveDir, { recursive: true });
+    await cp(sourceProjectDir, options.archiveDir, { recursive: true, force: true });
+    archivedProjectDir = options.archiveDir;
+    const friendly = sessionResult.schBuild?.project?.friendlyName;
+    if (friendly) {
+      const candidate = path.join(options.archiveDir, `${friendly}.eprj3`);
+      if (await pathExists(candidate)) archivedEprj3File = candidate;
+    }
+  }
+
+  if (options.openGui && (archivedEprj3File ?? sourceProjectDir)) {
+    const targetToOpen = archivedEprj3File ?? sourceProjectDir!;
+    await runner.openProject(targetToOpen, false);
+  }
+
+  const resolvedProjectPath = archivedEprj3File ?? sourceProjectDir ?? options.projectPath;
 
   const ok =
     sessionResult.libGate.ok &&
@@ -157,6 +218,8 @@ export async function runE2EBuild(
   return {
     ok,
     projectPath: resolvedProjectPath,
+    archivedProjectDir,
+    archivedEprj3File,
     libGate: sessionResult.libGate,
     schBuild: sessionResult.schBuild,
     pcbBuild: sessionResult.pcbBuild,

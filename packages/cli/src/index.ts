@@ -230,10 +230,20 @@ async function runBuild(
   const executable = getStringFlag(flags, 'bin');
   const autoRoute = flags.autoroute === true;
   const generateEprj3 = flags['lib-only'] !== true;
+  const openGui = flags['open-gui'] === true;
+  const outDir = getStringFlag(flags, 'out') ?? path.dirname(path.resolve(specPath));
+  const archiveDir = generateEprj3 ? path.join(outDir, 'project') : undefined;
   const spec = parseDesignSpec(JSON.parse(await readFile(specPath, 'utf8')) as unknown);
-  const summary = await runE2EBuild(spec, { projectPath, executable, autoRoute, generateEprj3 });
+  const summary = await runE2EBuild(spec, {
+    projectPath,
+    executable,
+    autoRoute,
+    generateEprj3,
+    archiveDir,
+    openGui,
+  });
 
-  const outDir = path.dirname(path.resolve(specPath));
+  await mkdir(outDir, { recursive: true });
   await writeFile(path.join(outDir, 'lib-gate-report.json'), JSON.stringify(summary.libGate, null, 2), 'utf8');
   await writeFile(path.join(outDir, 'pcb-plan.json'), JSON.stringify(summary.placementPlan, null, 2), 'utf8');
   await writeFile(path.join(outDir, 'handoff-checklist.md'), summary.handoffMarkdown, 'utf8');
@@ -248,6 +258,8 @@ async function runBuild(
       {
         ok: summary.ok,
         projectPath: summary.projectPath ?? '(bare headless session)',
+        archivedProjectDir: summary.archivedProjectDir,
+        archivedEprj3File: summary.archivedEprj3File,
         libGate: {
           ok: summary.libGate.ok,
           totalLcscCount: summary.libGate.totalLcscCount,
