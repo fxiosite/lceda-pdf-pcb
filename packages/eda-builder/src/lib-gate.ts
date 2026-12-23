@@ -98,8 +98,8 @@ function valuesCompatible(expected: string, actualText: string): boolean {
   }
 
   // Non-passive (IC / connector / crystal / TVS): token-aware & substring check
-  const normExpected = expected.replace(/×/g, 'x').toUpperCase();
-  const normActual = actualText.replace(/×/g, 'x').toUpperCase();
+  const normExpected = expected.replace(/×/g, 'x').toUpperCase().replace(/(\d+)PIN\b/g, '$1P');
+  const normActual = actualText.replace(/×/g, 'x').toUpperCase().replace(/(\d+)PIN\b/g, '$1P');
   const eKey = normExpected.replace(/[^A-Z0-9]/g, '');
   const aKey = normActual.replace(/[^A-Z0-9]/g, '');
   if (!eKey) return true;

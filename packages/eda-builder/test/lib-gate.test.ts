@@ -61,4 +61,28 @@ describe('lib-gate (7-rule anti-hallucination BOM gate)', () => {
     expect(bad?.checks[0].rule).toBe('R1_EXISTENCE');
     expect(bad?.checks[0].passed).toBe(false);
   });
+
+  it('normalizes connector pin abbreviations (e.g. TYPE-C 6PIN <-> TYPE-C 6P(073))', () => {
+    const spec = parseDesignSpec({
+      meta: { projectName: 'Conn-Norm', schematicName: 'SCH1', pcbName: 'PCB1', sourcePdf: 'a.pdf' },
+      bom: [{ item: 1, type: 'USB', designators: ['USB2'], qty: 1, footprint: 'USB-C', value: 'TYPE-C 6PIN', lcsc: 'C668623' }],
+      components: [{ designator: 'USB2', type: 'USB', value: 'TYPE-C 6PIN', footprint: 'USB-C', lcsc: 'C668623' }],
+      nets: [],
+      ncPins: [],
+    });
+
+    const report = evaluateLibGate(spec, [
+      {
+        lcsc: 'C668623',
+        deviceUuid: 'dev-6p',
+        symbolUuid: 'sym-6p',
+        footprintUuid: 'fp-6p',
+        title: 'TYPE-C 6P(073)',
+        mpn: 'TYPE-C 6P(073)',
+        value: 'Type-C 母 卧贴',
+      },
+    ]);
+    expect(report.ok).toBe(true);
+    expect(report.passedCount).toBe(1);
+  });
 });
