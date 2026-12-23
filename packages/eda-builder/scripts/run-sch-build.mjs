@@ -163,6 +163,7 @@ for (const c of spec.components) {
     maxPinY,
     pins: pinMap,
     sortedPins: sortedByY,
+    extraPts: [],
     isDenseIc: pinList.length >= 10,
   };
 }
@@ -317,17 +318,42 @@ for (const net of spec.nets || []) {
   rawPinConnections += pts.length;
   if (pts.length === 0) continue;
 
-  // Rule 1: Native Ground & Power NetFlag symbols (cleanest possible schematic, zero long power wires!)
+  // Rule 1: Native Ground & Power NetFlag symbols
+  // If two non-dense power pins are right next to each other (<= 90 units, e.g. F1.1 & D1.1 VBUS),
+  // wire them directly together with a T-junction and attach ONE outward Power flag instead of
+  // jamming a second flag into the neighboring component body!
   if (net.isGround || net.isPower) {
     const flagType = net.isGround ? 'Ground' : 'Power';
-    for (const p of pts) {
-      // Longer stub (40 units) on dense IC/connector pins so VBUS/GND labels never touch pin numbers
-      const stubLen = p.isDenseIc ? 40 : 20;
-      const ex = p.x + p.dir.dx * stubLen;
-      const ey = p.y + p.dir.dy * stubLen;
-      await drawSeg(p.x, p.y, ex, ey, undefined);
-      await attachNetFlag(flagType, netName, ex, ey, p.dir);
-      netFlagCount++;
+    const powerClusters = net.isPower ? clusterPins(pts, 90) : pts.map((p) => [p]);
+    for (const grp of powerClusters) {
+      if (grp.length === 2 && !grp[0].isDenseIc && !grp[1].isDenseIc) {
+        const [a, b] = grp;
+        // Prefer the horizontal pin (e.g. F1.1) as the flag host
+        const host = Math.abs(a.dir.dx) >= Math.abs(b.dir.dx) ? a : b;
+        const guest = host === a ? b : a;
+        const stubLen = 20;
+        const hx = host.x + host.dir.dx * stubLen;
+        const hy = host.y + host.dir.dy * stubLen;
+        // Connect guest cleanly into host's stub (L-route) + single outward flag
+        await drawSeg(host.x, host.y, hx, hy, undefined);
+        const cornerX = Math.round((host.x + hx) / 2);
+        await drawSeg(guest.x, guest.y, guest.x, hy, undefined);
+        await drawSeg(guest.x, hy, cornerX, hy, undefined);
+        await attachNetFlag(flagType, netName, hx, hy, host.dir);
+        placed[host.designator]?.extraPts.push({ x: hx + host.dir.dx * 25, y: hy + host.dir.dy * 25 });
+        netFlagCount++;
+        continue;
+      }
+
+      for (const p of grp) {
+        const stubLen = p.isDenseIc ? 40 : 15;
+        const ex = p.x + p.dir.dx * stubLen;
+        const ey = p.y + p.dir.dy * stubLen;
+        await drawSeg(p.x, p.y, ex, ey, undefined);
+        await attachNetFlag(flagType, netName, ex, ey, p.dir);
+        placed[p.designator]?.extraPts.push({ x: ex + p.dir.dx * 25, y: ey + p.dir.dy * 25 });
+        netFlagCount++;
+      }
     }
     continue;
   }
@@ -394,12 +420,16 @@ for (const block of spec.blocks || []) {
       xs.push(p.x);
       ys.push(p.y);
     }
+    for (const ep of info.extraPts || []) {
+      xs.push(ep.x);
+      ys.push(ep.y);
+    }
   }
   if (xs.length === 0) continue;
 
-  const padX = 65;
-  const padTop = 50;
-  const padBot = 60;
+  const padX = 50;
+  const padTop = 45;
+  const padBot = 45;
   blockRects.push({
     title: String(block.title || block.id),
     lineStyle: block.frameStyle === 'dashed' ? 1 : 0,
