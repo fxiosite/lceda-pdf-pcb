@@ -62,6 +62,8 @@ export const BlockSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   page: z.number().int().min(1).default(1),
+  components: z.array(z.string().min(1)).optional(),
+  frameStyle: z.enum(['solid', 'dashed', 'none']).default('solid'),
   gridBox: z
     .object({
       x: z.number(),

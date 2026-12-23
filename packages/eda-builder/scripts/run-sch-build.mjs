@@ -1,6 +1,9 @@
-// Universal lceda-pro invoke script: create .eprj3 project, place components using PDF-guided
-// module layout (anchors[]), resolve alphanumeric pin names (e.g. Type-C), merge nearby same-net
-// pins into direct orthogonal wires (eliminating redundant net labels), mark NC pins, save & verify.
+// Universal lceda-pro invoke script (v2):
+// 1) PDF-guided component layout (anchors[])
+// 2) Native Ground/Power NetFlag symbols rotated along pin direction (eliminates power/GND clutter)
+// 3) Graded signal routing: direct orthogonal wires for tight local pairs/unnamed nets,
+//    neat 30-unit outward stubs + labels for dense IC/connector pins & cross-block nets
+// 4) Automatic functional block frames (sch_PrimitiveRectangle) + centered titles (sch_PrimitiveText)
 const spec = __CLI__.args && __CLI__.args.spec;
 const anchorsArg = (__CLI__.args && __CLI__.args.anchors) || [];
 if (!spec || !Array.isArray(spec.components)) {
@@ -60,11 +63,13 @@ const page = pages[0];
 const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
 await eda.dmt_EditorControl.waitForDocumentReady(tabId);
 
-// Clear existing primitives for clean rebuild
+// Clear existing primitives
 const oldComps = await eda.sch_PrimitiveComponent.getAll();
 if (oldComps?.length) await eda.sch_PrimitiveComponent.delete(oldComps.map((c) => c.getState_PrimitiveId()));
 const oldWires = await eda.sch_PrimitiveWire.getAll();
 if (oldWires?.length) await eda.sch_PrimitiveWire.delete(oldWires.map((w) => w.getState_PrimitiveId()));
+const oldRects = await eda.sch_PrimitiveRectangle.getAll();
+if (oldRects?.length) await eda.sch_PrimitiveRectangle.delete(oldRects.map((r) => r.getState_PrimitiveId()));
 const oldTexts = await eda.sch_PrimitiveText.getAll();
 if (oldTexts?.length) await eda.sch_PrimitiveText.delete(oldTexts.map((t) => t.getState_PrimitiveId()));
 
@@ -95,7 +100,7 @@ for (const a of anchorsArg) {
   if (a && a.designator) anchorByDes[a.designator] = { x: a.x, y: a.y };
 }
 
-// Place all components using PDF-guided coordinates (fallback to grid if missing)
+// Place all components using PDF-guided coordinates
 const placed = {};
 const placedMissingLcsc = [];
 let fallbackIdx = 0;
@@ -140,8 +145,6 @@ for (const c of spec.components) {
     pinList.push(info);
   }
 
-  // Fallback ordinal index for alphanumeric connectors (e.g. Type-C 16P A1/B12 -> 1..14)
-  // Sort top-to-bottom on right/left sides so ordinal 1..N matches PDF pin order
   const sortedByY = [...pinList].sort((a, b) => b.y - a.y || a.x - b.x);
   placed[c.designator] = {
     primitiveId: comp.getState_PrimitiveId(),
@@ -149,10 +152,10 @@ for (const c of spec.components) {
     anchorY: y,
     pins: pinMap,
     sortedPins: sortedByY,
+    isDenseIc: pinList.length >= 10,
   };
 }
 
-// Helper to resolve a pin by exact number, pinName, or 1-based ordinal fallback
 function resolvePin(compInfo, pinKey) {
   if (!compInfo) return null;
   const key = String(pinKey);
@@ -160,7 +163,6 @@ function resolvePin(compInfo, pinKey) {
   const upper = key.toUpperCase();
   const byName = compInfo.sortedPins.find((p) => p.name.toUpperCase() === upper);
   if (byName) return byName;
-  // Ordinal fallback for alphanumeric connector symbols (e.g. USB Type-C 1..14)
   const ord = Number.parseInt(key, 10);
   if (Number.isFinite(ord) && ord >= 1 && ord <= compInfo.sortedPins.length) {
     return compInfo.sortedPins[ord - 1];
@@ -168,7 +170,46 @@ function resolvePin(compInfo, pinKey) {
   return null;
 }
 
-// Spatial clustering + direct orthogonal wire merging (mirrors net-merger.ts)
+function getOutwardDir(pinInfo, compInfo) {
+  const dx = pinInfo.x - compInfo.anchorX;
+  const dy = pinInfo.y - compInfo.anchorY;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0 ? { dx: 1, dy: 0 } : { dx: -1, dy: 0 };
+  }
+  return dy >= 0 ? { dx: 0, dy: 1 } : { dx: 0, dy: -1 };
+}
+
+async function drawSeg(x1, y1, x2, y2, netName) {
+  if (x1 === x2 && y1 === y2) return;
+  await eda.sch_PrimitiveWire.create([x1, y1, x2, y2], netName);
+}
+
+async function attachNetFlag(flagType, netName, x, y, dir) {
+  // Ground default rot=0 points DOWN; Power default rot=0 points UP
+  let rot = 0;
+  if (flagType === 'Ground') {
+    if (dir.dx > 0) rot = 90;
+    else if (dir.dx < 0) rot = 270;
+    else if (dir.dy > 0) rot = 180;
+    else rot = 0;
+  } else {
+    if (dir.dx > 0) rot = 270;
+    else if (dir.dx < 0) rot = 90;
+    else if (dir.dy < 0) rot = 180;
+    else rot = 0;
+  }
+  const f = await eda.sch_PrimitiveComponent.createNetFlag(flagType, netName, x, y, rot, false);
+  const fPins = f ? await f.getAllPins() : [];
+  if (fPins && fPins.length > 0) {
+    const px = Math.round(fPins[0].getState_X());
+    const py = Math.round(fPins[0].getState_Y());
+    if (px !== x || py !== y) {
+      await drawSeg(x, y, px, py, undefined);
+    }
+  }
+  return f;
+}
+
 function clusterPins(pts, radius) {
   const n = pts.length;
   const visited = new Array(n).fill(false);
@@ -196,13 +237,9 @@ function clusterPins(pts, radius) {
 
 const snap10 = (v) => Math.round(v / 10) * 10;
 
-async function drawSeg(x1, y1, x2, y2, netName) {
-  if (x1 === x2 && y1 === y2) return;
-  await eda.sch_PrimitiveWire.create([x1, y1, x2, y2], netName);
-}
-
 let rawPinConnections = 0;
 let mergedLabelCount = 0;
+let netFlagCount = 0;
 let directWiredClusters = 0;
 let globalChannel = 0;
 const missingPins = [];
@@ -218,48 +255,60 @@ for (const net of spec.nets || []) {
       continue;
     }
     pts.push({
+      designator: ref.designator,
       x: pinInfo.x,
       y: pinInfo.y,
       anchorX: compInfo.anchorX,
       anchorY: compInfo.anchorY,
+      isDenseIc: compInfo.isDenseIc,
+      dir: getOutwardDir(pinInfo, compInfo),
     });
   }
   rawPinConnections += pts.length;
   if (pts.length === 0) continue;
 
-  const isPowerLike = Boolean(net.isPower || net.isGround);
-  const radius = isPowerLike ? 420 : 600;
-  const clusters = clusterPins(pts, radius);
+  // Rule 1: Native Ground & Power NetFlag symbols (cleanest possible schematic, zero long power wires!)
+  if (net.isGround || net.isPower) {
+    const flagType = net.isGround ? 'Ground' : 'Power';
+    for (const p of pts) {
+      const ex = p.x + p.dir.dx * 20;
+      const ey = p.y + p.dir.dy * 20;
+      await drawSeg(p.x, p.y, ex, ey, undefined);
+      await attachNetFlag(flagType, netName, ex, ey, p.dir);
+      netFlagCount++;
+    }
+    continue;
+  }
+
+  // Rule 2: Graded signal routing
+  // - Tight local passive/opamp pairs or unnamed nets (<= 340 units, not crossing dense IC bodies): direct wire
+  // - Dense IC/connector pins or cross-block signals: neat 30-unit outward stub + net label
+  const clusters = clusterPins(pts, net.unnamed ? 500 : 320);
 
   for (const group of clusters) {
-    const needsLabel = !(net.unnamed && clusters.length === 1);
-    const label = needsLabel ? netName : undefined;
-
-    if (group.length === 1) {
-      const p = group[0];
-      const dx = p.x - p.anchorX;
-      const dy = p.y - p.anchorY;
-      const sx = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 20 : -20) : 0;
-      const sy = sx === 0 ? (dy >= 0 ? 20 : -20) : 0;
-      await drawSeg(p.x, p.y, p.x + sx, p.y + sy, label);
-      if (label) mergedLabelCount++;
+    const hasDenseMix = group.length > 1 && group.some((p) => p.isDenseIc) && !net.unnamed;
+    if (group.length === 1 || hasDenseMix) {
+      for (const p of group) {
+        const len = p.isDenseIc ? 30 : 20;
+        const ex = p.x + p.dir.dx * len;
+        const ey = p.y + p.dir.dy * len;
+        await drawSeg(p.x, p.y, ex, ey, netName);
+        mergedLabelCount++;
+      }
       continue;
     }
 
+    // Tight local cluster: direct orthogonal wire! (0 labels for unnamed single-cluster nets)
     directWiredClusters++;
+    const needsLabel = !(net.unnamed && clusters.length === 1);
+    const label = needsLabel ? netName : undefined;
     const sorted = [...group].sort((a, b) => a.x - b.x || a.y - b.y);
     const minX = sorted[0].x;
     const maxX = sorted[sorted.length - 1].x;
     const minY = Math.min(...sorted.map((p) => p.y));
-    const maxY = Math.max(...sorted.map((p) => p.y));
-
-    const offset = ((globalChannel % 5) + 1) * 20;
+    const offset = ((globalChannel % 4) + 1) * 20;
     globalChannel++;
-    const trunkY = net.isGround
-      ? snap10(minY - 30 - offset)
-      : net.isPower
-        ? snap10(maxY + 30 + offset)
-        : snap10(minY - 20 - offset);
+    const trunkY = snap10(minY - 20 - offset);
 
     for (const p of sorted) {
       await drawSeg(p.x, p.y, p.x, trunkY, undefined);
@@ -271,6 +320,57 @@ for (const net of spec.nets || []) {
     }
     if (label) mergedLabelCount++;
   }
+}
+
+// Rule 3: Automatic Functional Block Frames + Centered Titles
+let blockFrameCount = 0;
+for (const block of spec.blocks || []) {
+  if (block.frameStyle === 'none') continue;
+  const members =
+    Array.isArray(block.components) && block.components.length > 0
+      ? block.components
+      : (spec.components || []).filter((c) => c.blockId === block.id).map((c) => c.designator);
+
+  const xs = [];
+  const ys = [];
+  for (const des of members) {
+    const info = placed[des];
+    if (!info) continue;
+    xs.push(info.anchorX);
+    ys.push(info.anchorY);
+    for (const p of info.sortedPins) {
+      xs.push(p.x);
+      ys.push(p.y);
+    }
+  }
+  if (xs.length === 0) continue;
+
+  const padX = 75;
+  const padTop = 65;
+  const padBot = 75;
+  const minX = snap10(Math.min(...xs) - padX);
+  const maxX = snap10(Math.max(...xs) + padX);
+  const minY = snap10(Math.min(...ys) - padBot);
+  const maxY = snap10(Math.max(...ys) + padTop);
+  const bw = Math.max(160, maxX - minX);
+  const bh = Math.max(140, maxY - minY);
+  const lineStyle = block.frameStyle === 'dashed' ? 1 : 0;
+
+  await eda.sch_PrimitiveRectangle.create(minX, maxY, bw, bh, 0, 0, '#222222', 'none', 1, lineStyle);
+  await eda.sch_PrimitiveText.create(
+    snap10(minX + bw / 2),
+    snap10(minY + 24),
+    String(block.title || block.id),
+    0,
+    '#111111',
+    null,
+    18,
+    false,
+    false,
+    false,
+    4,
+  );
+  blockFrameCount++;
 }
 
 await eda.sch_Document.save();
@@ -322,6 +422,8 @@ return {
   placedMissingLcsc,
   wiredPinCount: rawPinConnections,
   mergedLabelCount,
+  netFlagCount,
+  blockFrameCount,
   reductionPercent,
   directWiredClusters,
   missingPins,
