@@ -51,3 +51,4 @@ lceda-pdf-pcb/
 2. [通用系统架构设计（architecture.md）](docs/architecture.md)
 3. [中间电子档案规范（spec-schema.md）](docs/spec-schema.md)
 4. [分阶段开发与 7 板验证计划（dev-plan.md）](docs/dev-plan.md)
+5. [实战复盘与避坑经验总结（lessons-learned.md）](docs/lessons-learned.md)
