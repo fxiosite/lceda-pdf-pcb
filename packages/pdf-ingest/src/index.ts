@@ -1,1 +1,3 @@
-export { SCHEMA_VERSION } from '@pdf2eda/spec-schema';
+export * from './bom-parser.js';
+export * from './pdf-extractor.js';
+export * from './gate1.js';

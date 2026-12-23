@@ -10,6 +10,7 @@
     "build": "tsc"
   },
   "dependencies": {
-    "@pdf2eda/spec-schema": "workspace:*"
+    "@pdf2eda/spec-schema": "workspace:*",
+    "xlsx": "^0.18.5"
   }
 }
