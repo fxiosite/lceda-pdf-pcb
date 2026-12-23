@@ -208,14 +208,14 @@ export async function runE2EBuild(
   let archivedEprj3File: string | undefined;
 
   if (sourceProjectDir && options.archiveDir) {
-    await mkdir(options.archiveDir, { recursive: true });
-    await cp(sourceProjectDir, options.archiveDir, { recursive: true, force: true });
-    archivedProjectDir = options.archiveDir;
-    const friendly = sessionResult.schBuild?.project?.friendlyName;
-    if (friendly) {
-      const candidate = path.join(options.archiveDir, `${friendly}.eprj3`);
-      if (await pathExists(candidate)) archivedEprj3File = candidate;
-    }
+    const folderName = path.basename(sourceProjectDir);
+    const targetSubDir = path.join(options.archiveDir, folderName);
+    await mkdir(targetSubDir, { recursive: true });
+    await cp(sourceProjectDir, targetSubDir, { recursive: true, force: true });
+    archivedProjectDir = targetSubDir;
+    const friendly = sessionResult.schBuild?.project?.friendlyName ?? folderName;
+    const candidate = path.join(targetSubDir, `${friendly}.eprj3`);
+    if (await pathExists(candidate)) archivedEprj3File = candidate;
   }
 
   if (options.openGui && (archivedEprj3File ?? sourceProjectDir)) {
