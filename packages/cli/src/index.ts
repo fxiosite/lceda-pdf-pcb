@@ -233,6 +233,8 @@ async function runBuild(
   const openGui = flags['open-gui'] === true;
   const outDir = getStringFlag(flags, 'out') ?? path.dirname(path.resolve(specPath));
   const archiveDir = generateEprj3 ? path.join(outDir, 'project') : undefined;
+  const pdfLocationsPath =
+    getStringFlag(flags, 'locations') ?? path.join(outDir, 'designator-locations.json');
   const spec = parseDesignSpec(JSON.parse(await readFile(specPath, 'utf8')) as unknown);
   const summary = await runE2EBuild(spec, {
     projectPath,
@@ -241,6 +243,7 @@ async function runBuild(
     generateEprj3,
     archiveDir,
     openGui,
+    pdfLocationsPath,
   });
 
   await mkdir(outDir, { recursive: true });
@@ -270,6 +273,9 @@ async function runBuild(
           ? {
               placedCount: summary.schBuild.placedCount,
               wiredPinCount: summary.schBuild.wiredPinCount,
+              mergedLabelCount: summary.schBuild.mergedLabelCount,
+              reductionPercent: summary.schBuild.reductionPercent,
+              directWiredClusters: summary.schBuild.directWiredClusters,
               missingPins: summary.schBuild.missingPins,
               ncApplied: summary.schBuild.ncApplied,
               ncFailed: summary.schBuild.ncFailed,

@@ -1,10 +1,15 @@
-import { cp, mkdir, stat } from 'node:fs/promises';
+import { cp, mkdir, readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateDesignSpec, type DesignSpec } from '@pdf2eda/spec-schema';
 import { evaluateLibGate, type FetchedLcscDevice, type LibGateReport } from './lib-gate.js';
 import { buildGate2HandoffChecklist, renderGate2HandoffMarkdown } from './handoff.js';
+import {
+  mapPdfLocationsToSchematicCoords,
+  type PdfLayoutInput,
+  type SchematicAnchor,
+} from './net-merger.js';
 import { planModularPlacement, type ModularPlacementPlan } from './pcb-route.js';
 import { LcedaSessionManager, RealLcedaCliRunner, type LcedaCliRunner } from './session.js';
 
@@ -23,6 +28,8 @@ export interface E2EBuildOptions {
   archiveDir?: string;
   /** If true, opens the archived .eprj3 in a visible LCEDA-Pro GUI window after build */
   openGui?: boolean;
+  /** Optional path to designator-locations.json for PDF-guided schematic module layout */
+  pdfLocationsPath?: string;
 }
 
 export interface SchBuildRawResult {
@@ -31,6 +38,9 @@ export interface SchBuildRawResult {
   placedCount: number;
   placedMissingLcsc: string[];
   wiredPinCount: number;
+  mergedLabelCount?: number;
+  reductionPercent?: number;
+  directWiredClusters?: number;
   missingPins: string[];
   ncApplied: number;
   ncFailed: string[];
@@ -147,12 +157,19 @@ export async function runE2EBuild(
     let pcbBuild: PcbBuildRawResult | undefined;
 
     if (generateEprj3 && libGate.ok) {
-      log(`Running run-sch-build.mjs (${spec.components.length} components, ${spec.nets.length} nets)...`);
+      let anchors: SchematicAnchor[] = [];
+      if (options.pdfLocationsPath && (await pathExists(options.pdfLocationsPath))) {
+        const locJson = JSON.parse(await readFile(options.pdfLocationsPath, 'utf8')) as PdfLayoutInput;
+        anchors = mapPdfLocationsToSchematicCoords(spec, locJson);
+        log(`Mapped ${anchors.length} component anchors from PDF coordinates.`);
+      }
+
+      log(`Running run-sch-build.mjs (${spec.components.length} components, ${spec.nets.length} nets, node-merging enabled)...`);
       const schScript = path.join(SCRIPTS_DIR, 'run-sch-build.mjs');
       const schRes = await runner.invoke<SchBuildRawResult>(
         sessionId,
         schScript,
-        { spec },
+        { spec, anchors },
         180_000,
       );
       if (!schRes.ok || !schRes.value?.ok) {
@@ -160,7 +177,7 @@ export async function runE2EBuild(
       }
       schBuild = schRes.value;
       log(
-        `Schematic built: placed=${schBuild.placedCount}, wiredPins=${schBuild.wiredPinCount}, nc=${schBuild.ncApplied}, project=${schBuild.project?.path ?? schBuild.project?.uuid}`,
+        `Schematic built: placed=${schBuild.placedCount}, wiredPins=${schBuild.wiredPinCount}, mergedLabels=${schBuild.mergedLabelCount ?? 'N/A'} (-${schBuild.reductionPercent ?? 0}%), directClusters=${schBuild.directWiredClusters ?? 0}, missingPins=${schBuild.missingPins.length}, nc=${schBuild.ncApplied}`,
       );
 
       log(`Running run-pcb-build.mjs (${placementPlan.setup.outline.widthMm}x${placementPlan.setup.outline.heightMm}mm, autoRoute=${Boolean(options.autoRoute)})...`);

@@ -1,6 +1,8 @@
-// Universal lceda-pro invoke script: create .eprj3 project, place all BOM components,
-// wire every net cleanly via outward pin stubs + net labels, mark NC pins, save & run ERC + Netlist.
+// Universal lceda-pro invoke script: create .eprj3 project, place components using PDF-guided
+// module layout (anchors[]), resolve alphanumeric pin names (e.g. Type-C), merge nearby same-net
+// pins into direct orthogonal wires (eliminating redundant net labels), mark NC pins, save & verify.
 const spec = __CLI__.args && __CLI__.args.spec;
+const anchorsArg = (__CLI__.args && __CLI__.args.anchors) || [];
 if (!spec || !Array.isArray(spec.components)) {
   throw new Error('spec with components[] is required in --args');
 }
@@ -87,20 +89,18 @@ for (const id of lcscIds) {
   if (oneList[0]) devByLcsc[id] = oneList[0];
 }
 
-// Place all components on a generous grid (col spacing 260, row spacing 260 in 10mil units;
-// large ICs get extra space at the top row)
+// Build anchor lookup from PDF-guided layout mapper
+const anchorByDes = {};
+for (const a of anchorsArg) {
+  if (a && a.designator) anchorByDes[a.designator] = { x: a.x, y: a.y };
+}
+
+// Place all components using PDF-guided coordinates (fallback to grid if missing)
 const placed = {};
 const placedMissingLcsc = [];
-const sortedComps = [...spec.components].sort((a, b) => {
-  const aBig = /LQFP|QFP|MCU|STM32|TYPE-C/i.test(`${a.footprint} ${a.type}`) ? 0 : 1;
-  const bBig = /LQFP|QFP|MCU|STM32|TYPE-C/i.test(`${b.footprint} ${b.type}`) ? 0 : 1;
-  return aBig - bBig;
-});
+let fallbackIdx = 0;
 
-const COLS = 6;
-let col = 0;
-let row = 0;
-for (const c of sortedComps) {
+for (const c of spec.components) {
   if (!c.lcsc) {
     placedMissingLcsc.push(c.designator);
     continue;
@@ -111,14 +111,10 @@ for (const c of sortedComps) {
     continue;
   }
 
-  const isLarge = /LQFP|QFP|MCU|STM32/i.test(`${c.footprint} ${c.type}`);
-  if (isLarge && col > 0) {
-    col = 0;
-    row += 2;
-  }
-
-  const x = 300 + col * 280;
-  const y = 2600 - row * 280;
+  const preset = anchorByDes[c.designator];
+  const x = preset ? preset.x : 300 + (fallbackIdx % 6) * 280;
+  const y = preset ? preset.y : 2200 - Math.floor(fallbackIdx / 6) * 260;
+  if (!preset) fallbackIdx++;
 
   const comp = await eda.sch_PrimitiveComponent.create(dev, x, y, undefined, 0, false, true, true);
   if (!comp) throw new Error(`Failed to place ${c.designator} (${c.lcsc})`);
@@ -130,68 +126,155 @@ for (const c of sortedComps) {
 
   const pins = await comp.getAllPins();
   const pinMap = {};
+  const pinList = [];
   for (const p of pins || []) {
-    const px = Math.round(p.getState_X());
-    const py = Math.round(p.getState_Y());
-    const rot = Math.round(p.getState_Rotation() || 0);
-    pinMap[String(p.getState_PinNumber())] = {
+    const info = {
       id: p.getState_PrimitiveId(),
-      x: px,
-      y: py,
-      rot,
+      number: String(p.getState_PinNumber()),
+      x: Math.round(p.getState_X()),
+      y: Math.round(p.getState_Y()),
+      rot: Math.round(p.getState_Rotation() || 0),
       name: String(p.getState_PinName() || ''),
     };
+    pinMap[info.number] = info;
+    pinList.push(info);
   }
+
+  // Fallback ordinal index for alphanumeric connectors (e.g. Type-C 16P A1/B12 -> 1..14)
+  // Sort top-to-bottom on right/left sides so ordinal 1..N matches PDF pin order
+  const sortedByY = [...pinList].sort((a, b) => b.y - a.y || a.x - b.x);
   placed[c.designator] = {
     primitiveId: comp.getState_PrimitiveId(),
     anchorX: x,
     anchorY: y,
     pins: pinMap,
+    sortedPins: sortedByY,
   };
-
-  if (isLarge) {
-    col = 0;
-    row += 2;
-  } else {
-    col++;
-    if (col >= COLS) {
-      col = 0;
-      row++;
-    }
-  }
 }
 
-// Wire every net pin with an outward 20-unit stub carrying the net name
-let wiredPinCount = 0;
+// Helper to resolve a pin by exact number, pinName, or 1-based ordinal fallback
+function resolvePin(compInfo, pinKey) {
+  if (!compInfo) return null;
+  const key = String(pinKey);
+  if (compInfo.pins[key]) return compInfo.pins[key];
+  const upper = key.toUpperCase();
+  const byName = compInfo.sortedPins.find((p) => p.name.toUpperCase() === upper);
+  if (byName) return byName;
+  // Ordinal fallback for alphanumeric connector symbols (e.g. USB Type-C 1..14)
+  const ord = Number.parseInt(key, 10);
+  if (Number.isFinite(ord) && ord >= 1 && ord <= compInfo.sortedPins.length) {
+    return compInfo.sortedPins[ord - 1];
+  }
+  return null;
+}
+
+// Spatial clustering + direct orthogonal wire merging (mirrors net-merger.ts)
+function clusterPins(pts, radius) {
+  const n = pts.length;
+  const visited = new Array(n).fill(false);
+  const clusters = [];
+  for (let i = 0; i < n; i++) {
+    if (visited[i]) continue;
+    const q = [i];
+    visited[i] = true;
+    const grp = [];
+    while (q.length > 0) {
+      const cur = q.shift();
+      grp.push(pts[cur]);
+      for (let j = 0; j < n; j++) {
+        if (visited[j]) continue;
+        if (Math.hypot(pts[cur].x - pts[j].x, pts[cur].y - pts[j].y) <= radius) {
+          visited[j] = true;
+          q.push(j);
+        }
+      }
+    }
+    clusters.push(grp);
+  }
+  return clusters;
+}
+
+const snap10 = (v) => Math.round(v / 10) * 10;
+
+async function drawSeg(x1, y1, x2, y2, netName) {
+  if (x1 === x2 && y1 === y2) return;
+  await eda.sch_PrimitiveWire.create([x1, y1, x2, y2], netName);
+}
+
+let rawPinConnections = 0;
+let mergedLabelCount = 0;
+let directWiredClusters = 0;
+let globalChannel = 0;
 const missingPins = [];
+
 for (const net of spec.nets || []) {
   const netName = String(net.name);
+  const pts = [];
   for (const ref of net.pins || []) {
     const compInfo = placed[ref.designator];
-    const pinInfo = compInfo?.pins?.[String(ref.pin)];
+    const pinInfo = resolvePin(compInfo, ref.pin);
     if (!pinInfo) {
       missingPins.push(`${ref.designator}.${ref.pin} (${netName})`);
       continue;
     }
+    pts.push({
+      x: pinInfo.x,
+      y: pinInfo.y,
+      anchorX: compInfo.anchorX,
+      anchorY: compInfo.anchorY,
+    });
+  }
+  rawPinConnections += pts.length;
+  if (pts.length === 0) continue;
 
-    // Direction away from component anchor
-    const dxAnchor = pinInfo.x - compInfo.anchorX;
-    const dyAnchor = pinInfo.y - compInfo.anchorY;
-    let sx = 0;
-    let sy = 0;
-    if (Math.abs(dxAnchor) >= Math.abs(dyAnchor)) {
-      sx = dxAnchor >= 0 ? 20 : -20;
-    } else {
-      sy = dyAnchor >= 0 ? 20 : -20;
+  const isPowerLike = Boolean(net.isPower || net.isGround);
+  const radius = isPowerLike ? 420 : 600;
+  const clusters = clusterPins(pts, radius);
+
+  for (const group of clusters) {
+    const needsLabel = !(net.unnamed && clusters.length === 1);
+    const label = needsLabel ? netName : undefined;
+
+    if (group.length === 1) {
+      const p = group[0];
+      const dx = p.x - p.anchorX;
+      const dy = p.y - p.anchorY;
+      const sx = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 20 : -20) : 0;
+      const sy = sx === 0 ? (dy >= 0 ? 20 : -20) : 0;
+      await drawSeg(p.x, p.y, p.x + sx, p.y + sy, label);
+      if (label) mergedLabelCount++;
+      continue;
     }
 
-    await eda.sch_PrimitiveWire.create([pinInfo.x, pinInfo.y, pinInfo.x + sx, pinInfo.y + sy], netName);
-    wiredPinCount++;
+    directWiredClusters++;
+    const sorted = [...group].sort((a, b) => a.x - b.x || a.y - b.y);
+    const minX = sorted[0].x;
+    const maxX = sorted[sorted.length - 1].x;
+    const minY = Math.min(...sorted.map((p) => p.y));
+    const maxY = Math.max(...sorted.map((p) => p.y));
+
+    const offset = ((globalChannel % 5) + 1) * 20;
+    globalChannel++;
+    const trunkY = net.isGround
+      ? snap10(minY - 30 - offset)
+      : net.isPower
+        ? snap10(maxY + 30 + offset)
+        : snap10(minY - 20 - offset);
+
+    for (const p of sorted) {
+      await drawSeg(p.x, p.y, p.x, trunkY, undefined);
+    }
+    if (minX !== maxX) {
+      await drawSeg(minX, trunkY, maxX, trunkY, label);
+    } else {
+      await drawSeg(minX, trunkY, minX + 20, trunkY, label);
+    }
+    if (label) mergedLabelCount++;
   }
 }
 
 await eda.sch_Document.save();
-await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 60000 });
+await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 20000 }).catch(() => null);
 
 // Mark explicit NC pins via Source API
 const identity = { projectId: project.uuid, schematicName: sch.name, pageName: page.name };
@@ -199,7 +282,7 @@ let ncApplied = 0;
 const ncFailed = [];
 for (const nc of spec.ncPins || []) {
   const compInfo = placed[nc.designator];
-  const pinInfo = compInfo?.pins?.[String(nc.pin)];
+  const pinInfo = resolvePin(compInfo, nc.pin);
   if (!compInfo || !pinInfo) {
     ncFailed.push(`${nc.designator}.${nc.pin}`);
     continue;
@@ -223,6 +306,11 @@ await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 20000 }).catch(() =
 const ercRaw = await eda.sch_Drc.check(true, false, true);
 const netlistRaw = await eda.sch_Netlist.getNetlist();
 
+const reductionPercent =
+  rawPinConnections === 0
+    ? 0
+    : Math.round(((rawPinConnections - mergedLabelCount) / rawPinConnections) * 1000) / 10;
+
 return {
   ok: true,
   project: {
@@ -232,7 +320,10 @@ return {
   },
   placedCount: Object.keys(placed).length,
   placedMissingLcsc,
-  wiredPinCount,
+  wiredPinCount: rawPinConnections,
+  mergedLabelCount,
+  reductionPercent,
+  directWiredClusters,
   missingPins,
   ncApplied,
   ncFailed,
