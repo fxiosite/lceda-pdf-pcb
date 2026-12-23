@@ -321,8 +321,10 @@ for (const net of spec.nets || []) {
   if (net.isGround || net.isPower) {
     const flagType = net.isGround ? 'Ground' : 'Power';
     for (const p of pts) {
-      const ex = p.x + p.dir.dx * 20;
-      const ey = p.y + p.dir.dy * 20;
+      // Longer stub (40 units) on dense IC/connector pins so VBUS/GND labels never touch pin numbers
+      const stubLen = p.isDenseIc ? 40 : 20;
+      const ex = p.x + p.dir.dx * stubLen;
+      const ey = p.y + p.dir.dy * stubLen;
       await drawSeg(p.x, p.y, ex, ey, undefined);
       await attachNetFlag(flagType, netName, ex, ey, p.dir);
       netFlagCount++;
@@ -372,8 +374,8 @@ for (const net of spec.nets || []) {
   }
 }
 
-// Rule 3: Automatic Functional Block Frames + Centered Titles
-let blockFrameCount = 0;
+// Rule 3: Automatic Functional Block Frames + Centered Titles (with inter-block overlap resolution)
+const blockRects = [];
 for (const block of spec.blocks || []) {
   if (block.frameStyle === 'none') continue;
   const members =
@@ -395,22 +397,63 @@ for (const block of spec.blocks || []) {
   }
   if (xs.length === 0) continue;
 
-  const padX = 75;
-  const padTop = 65;
-  const padBot = 75;
-  const minX = snap10(Math.min(...xs) - padX);
-  const maxX = snap10(Math.max(...xs) + padX);
-  const minY = snap10(Math.min(...ys) - padBot);
-  const maxY = snap10(Math.max(...ys) + padTop);
-  const bw = Math.max(160, maxX - minX);
-  const bh = Math.max(140, maxY - minY);
-  const lineStyle = block.frameStyle === 'dashed' ? 1 : 0;
+  const padX = 65;
+  const padTop = 50;
+  const padBot = 60;
+  blockRects.push({
+    title: String(block.title || block.id),
+    lineStyle: block.frameStyle === 'dashed' ? 1 : 0,
+    minX: snap10(Math.min(...xs) - padX),
+    maxX: snap10(Math.max(...xs) + padX),
+    minY: snap10(Math.min(...ys) - padBot),
+    maxY: snap10(Math.max(...ys) + padTop),
+  });
+}
 
-  await eda.sch_PrimitiveRectangle.create(minX, maxY, bw, bh, 0, 0, '#222222', 'none', 1, lineStyle);
+// Shrink overlapping edges between adjacent block frames to midpoint with a 10-unit gap
+for (let i = 0; i < blockRects.length; i++) {
+  for (let j = i + 1; j < blockRects.length; j++) {
+    const a = blockRects[i];
+    const b = blockRects[j];
+    const overlapX = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+    const overlapY = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+    if (overlapX > 0 && overlapY > 0) {
+      if (overlapY <= overlapX) {
+        // Resolve vertically
+        if (a.minY + a.maxY > b.minY + b.maxY) {
+          const mid = snap10((a.minY + b.maxY) / 2);
+          a.minY = mid + 10;
+          b.maxY = mid - 10;
+        } else {
+          const mid = snap10((b.minY + a.maxY) / 2);
+          b.minY = mid + 10;
+          a.maxY = mid - 10;
+        }
+      } else {
+        // Resolve horizontally
+        if (a.minX + a.maxX < b.minX + b.maxX) {
+          const mid = snap10((a.maxX + b.minX) / 2);
+          a.maxX = mid - 10;
+          b.minX = mid + 10;
+        } else {
+          const mid = snap10((b.maxX + a.minX) / 2);
+          b.maxX = mid - 10;
+          a.minX = mid + 10;
+        }
+      }
+    }
+  }
+}
+
+let blockFrameCount = 0;
+for (const r of blockRects) {
+  const bw = Math.max(120, r.maxX - r.minX);
+  const bh = Math.max(100, r.maxY - r.minY);
+  await eda.sch_PrimitiveRectangle.create(r.minX, r.maxY, bw, bh, 0, 0, '#222222', 'none', 1, r.lineStyle);
   await eda.sch_PrimitiveText.create(
-    snap10(minX + bw / 2),
-    snap10(minY + 24),
-    String(block.title || block.id),
+    snap10(r.minX + bw / 2),
+    snap10(r.minY + 20),
+    r.title,
     0,
     '#111111',
     null,

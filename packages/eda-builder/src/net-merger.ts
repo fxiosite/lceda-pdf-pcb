@@ -78,11 +78,12 @@ export function mapPdfLocationsToSchematicCoords(
 ): SchematicAnchor[] {
   const pageW = pdfLayout.pageWidth ?? 841.89;
   const pageH = pdfLayout.pageHeight ?? 595.28;
-  // Uniform aspect-preserving scale: A4 (842x595 pt) -> ~2190x1550 (10mil units)
-  const scale = options.scale ?? 2.6;
+  // Uniform aspect-preserving scale: A4 (842x595 pt) -> ~1770x1250 (10mil units)
+  // Keeps passive stacks (e.g. R1/R2/F1) compact just like the original PDF.
+  const scale = options.scale ?? 2.1;
   const margin = options.margin ?? 150;
-  const minSepX = options.minSepX ?? 70;
-  const minSepY = options.minSepY ?? 55;
+  const minSepX = options.minSepX ?? 60;
+  const minSepY = options.minSepY ?? 40;
 
   // Map designator -> blockId from spec.blocks[] or component.blockId
   const blockOfDes = new Map<string, string>();

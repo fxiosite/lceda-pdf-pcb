@@ -40,7 +40,7 @@ describe('net-merger (PDF-guided layout + direct-wire node merging)', () => {
 
     expect(r4.y).toBeGreaterThan(r5.y);
     expect(u3.x).toBeGreaterThan(r4.x);
-    expect(Math.hypot(r4.x - r5.x, r4.y - r5.y)).toBeGreaterThanOrEqual(100);
+    expect(Math.hypot(r4.x - r5.x, r4.y - r5.y)).toBeGreaterThanOrEqual(40);
   });
 
   it('merges nearby same-net pins into direct wires and eliminates unnamed net labels', () => {
