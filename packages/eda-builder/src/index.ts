@@ -1,1 +1,5 @@
-export { SCHEMA_VERSION } from '@pdf2eda/spec-schema';
+export * from './session.js';
+export * from './lib-gate.js';
+export * from './probe.js';
+export * from './sch-builder.js';
+export * from './sch-verify.js';
