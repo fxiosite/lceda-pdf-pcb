@@ -228,13 +228,20 @@ async function runBuild(
   }
   const projectPath = getStringFlag(flags, 'project');
   const executable = getStringFlag(flags, 'bin');
+  const autoRoute = flags.autoroute === true;
   const spec = parseDesignSpec(JSON.parse(await readFile(specPath, 'utf8')) as unknown);
-  const summary = await runE2EBuild(spec, { projectPath, executable });
+  const summary = await runE2EBuild(spec, { projectPath, executable, autoRoute });
 
   const outDir = path.dirname(path.resolve(specPath));
   await writeFile(path.join(outDir, 'lib-gate-report.json'), JSON.stringify(summary.libGate, null, 2), 'utf8');
   await writeFile(path.join(outDir, 'pcb-plan.json'), JSON.stringify(summary.placementPlan, null, 2), 'utf8');
   await writeFile(path.join(outDir, 'handoff-checklist.md'), summary.handoffMarkdown, 'utf8');
+  if (summary.schBuild) {
+    await writeFile(path.join(outDir, 'sch-build-result.json'), JSON.stringify(summary.schBuild, null, 2), 'utf8');
+  }
+  if (summary.pcbBuild) {
+    await writeFile(path.join(outDir, 'pcb-build-result.json'), JSON.stringify(summary.pcbBuild, null, 2), 'utf8');
+  }
   console.log(
     JSON.stringify(
       {
@@ -246,6 +253,26 @@ async function runBuild(
           passedCount: summary.libGate.passedCount,
           failedCount: summary.libGate.failedCount,
         },
+        schBuild: summary.schBuild
+          ? {
+              placedCount: summary.schBuild.placedCount,
+              wiredPinCount: summary.schBuild.wiredPinCount,
+              missingPins: summary.schBuild.missingPins,
+              ncApplied: summary.schBuild.ncApplied,
+              ncFailed: summary.schBuild.ncFailed,
+            }
+          : undefined,
+        pcbBuild: summary.pcbBuild
+          ? {
+              totalComps: summary.pcbBuild.totalComps,
+              moved: summary.pcbBuild.moved,
+              lineCount: summary.pcbBuild.lineCount,
+              viaCount: summary.pcbBuild.viaCount,
+              ratlineCount: summary.pcbBuild.ratlineCount,
+              drcStrict: summary.pcbBuild.drcStrict,
+              drcDetailCount: summary.pcbBuild.drcDetailCount,
+            }
+          : undefined,
         placedCount: summary.placementPlan.placements.length,
         collisionCount: summary.placementPlan.collisionCount,
       },

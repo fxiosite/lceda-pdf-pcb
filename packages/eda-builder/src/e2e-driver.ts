@@ -13,12 +13,46 @@ export interface E2EBuildOptions {
   projectPath?: string;
   runner?: LcedaCliRunner;
   executable?: string;
+  /** If true, generates full .eprj3 schematic + PCB in LCEDA-Pro (default: true) */
+  generateEprj3?: boolean;
+  /** If true, invokes LCEDA-Pro built-in auto-router (can take 2-5 min on dense boards) */
+  autoRoute?: boolean;
+}
+
+export interface SchBuildRawResult {
+  ok: boolean;
+  project?: { uuid?: string; friendlyName?: string; path?: string };
+  placedCount: number;
+  placedMissingLcsc: string[];
+  wiredPinCount: number;
+  missingPins: string[];
+  ncApplied: number;
+  ncFailed: string[];
+  ercRaw?: unknown;
+  netlistRaw?: unknown;
+}
+
+export interface PcbBuildRawResult {
+  ok: boolean;
+  totalComps: number;
+  moved: number;
+  missingInPlan: string[];
+  stage1DrcCount: unknown;
+  routeRes?: unknown;
+  lineCount: number;
+  viaCount: number;
+  ratlineCount: unknown;
+  drcStrict: unknown;
+  drcDetailCount: unknown;
+  drcDetailSample?: unknown;
 }
 
 export interface E2EBuildSummary {
   ok: boolean;
   projectPath?: string;
   libGate: LibGateReport;
+  schBuild?: SchBuildRawResult;
+  pcbBuild?: PcbBuildRawResult;
   placementPlan: ModularPlacementPlan;
   handoffMarkdown: string;
 }
@@ -27,8 +61,9 @@ export interface E2EBuildSummary {
  * Universal E2E driver for `pdf2eda build`:
  * 1) Enforces Gate 1 (`validateDesignSpec` must have 0 unresolved blockers)
  * 2) Opens a guarded headless `lceda-pro` session (`--destroy` guaranteed in finally)
- * 3) Runs live 7-rule LCSC BOM Library Gate via `run-lib-gate.mjs`
- * 4) Computes collision-free modular PCB placement plan + Gate 2 Handoff Checklist
+ * 3) Runs live 7-rule LCSC BOM Library Gate (`run-lib-gate.mjs`)
+ * 4) If `generateEprj3 !== false`, runs `run-sch-build.mjs` + `run-pcb-build.mjs` to emit `.eprj3`
+ * 5) Generates Gate 2 Handoff Checklist (`handoff-checklist.md`)
  */
 export async function runE2EBuild(
   spec: DesignSpec,
@@ -43,33 +78,88 @@ export async function runE2EBuild(
 
   const runner = options.runner ?? new RealLcedaCliRunner(options.executable);
   const sessionMgr = new LcedaSessionManager(runner);
+  const placementPlan = planModularPlacement(spec);
+  const generateEprj3 = options.generateEprj3 ?? true;
 
   const uniqueLcscIds = Array.from(
     new Set(spec.components.map((c) => c.lcsc).filter((id): id is string => Boolean(id))),
   );
 
-  const libGate = await sessionMgr.withHeadlessSession(options.projectPath, async (sessionId) => {
+  const sessionResult = await sessionMgr.withHeadlessSession(options.projectPath, async (sessionId) => {
+    const t0 = Date.now();
+    const log = (msg: string) => console.error(`[pdf2eda +${((Date.now() - t0) / 1000).toFixed(1)}s] ${msg}`);
+
+    log(`Session opened (${sessionId}). Running 7-rule LCSC library gate (${uniqueLcscIds.length} IDs)...`);
     const libScript = path.join(SCRIPTS_DIR, 'run-lib-gate.mjs');
-    const res = await runner.invoke<{ ok: boolean; devices: FetchedLcscDevice[] }>(
+    const libRes = await runner.invoke<{ ok: boolean; devices: FetchedLcscDevice[] }>(
       sessionId,
       libScript,
       { lcscIds: uniqueLcscIds },
       120_000,
     );
-    if (!res.ok || !res.value?.ok) {
-      throw new Error(`run-lib-gate.mjs failed: ${res.error?.message ?? 'unknown error'}`);
+    if (!libRes.ok || !libRes.value?.ok) {
+      throw new Error(`run-lib-gate.mjs failed: ${libRes.error?.message ?? 'unknown error'}`);
     }
-    return evaluateLibGate(spec, res.value.devices);
+    const libGate = evaluateLibGate(spec, libRes.value.devices);
+    log(`Library gate done: ${libGate.passedCount}/${libGate.totalLcscCount} passed.`);
+
+    let schBuild: SchBuildRawResult | undefined;
+    let pcbBuild: PcbBuildRawResult | undefined;
+
+    if (generateEprj3 && libGate.ok) {
+      log(`Running run-sch-build.mjs (${spec.components.length} components, ${spec.nets.length} nets)...`);
+      const schScript = path.join(SCRIPTS_DIR, 'run-sch-build.mjs');
+      const schRes = await runner.invoke<SchBuildRawResult>(
+        sessionId,
+        schScript,
+        { spec },
+        180_000,
+      );
+      if (!schRes.ok || !schRes.value?.ok) {
+        throw new Error(`run-sch-build.mjs failed: ${schRes.error?.message ?? 'unknown error'}`);
+      }
+      schBuild = schRes.value;
+      log(
+        `Schematic built: placed=${schBuild.placedCount}, wiredPins=${schBuild.wiredPinCount}, nc=${schBuild.ncApplied}, project=${schBuild.project?.path ?? schBuild.project?.uuid}`,
+      );
+
+      log(`Running run-pcb-build.mjs (${placementPlan.setup.outline.widthMm}x${placementPlan.setup.outline.heightMm}mm, autoRoute=${Boolean(options.autoRoute)})...`);
+      const pcbScript = path.join(SCRIPTS_DIR, 'run-pcb-build.mjs');
+      const pcbRes = await runner.invoke<PcbBuildRawResult>(
+        sessionId,
+        pcbScript,
+        { placementPlan, autoRoute: Boolean(options.autoRoute) },
+        options.autoRoute ? 300_000 : 120_000,
+      );
+      if (!pcbRes.ok || !pcbRes.value?.ok) {
+        throw new Error(`run-pcb-build.mjs failed: ${pcbRes.error?.message ?? 'unknown error'}`);
+      }
+      pcbBuild = pcbRes.value;
+      log(
+        `PCB built: moved=${pcbBuild.moved}/${pcbBuild.totalComps}, lines=${pcbBuild.lineCount}, vias=${pcbBuild.viaCount}, ratlines=${String(pcbBuild.ratlineCount)}, drcStrict=${String(pcbBuild.drcStrict)}`,
+      );
+    }
+
+    return { libGate, schBuild, pcbBuild };
   });
 
-  const placementPlan = planModularPlacement(spec);
   const checklist = buildGate2HandoffChecklist(spec);
   const handoffMarkdown = renderGate2HandoffMarkdown(spec, checklist, placementPlan);
+  const resolvedProjectPath = sessionResult.schBuild?.project?.path ?? options.projectPath;
+
+  const ok =
+    sessionResult.libGate.ok &&
+    placementPlan.unplaced.length === 0 &&
+    placementPlan.collisionCount === 0 &&
+    (!generateEprj3 ||
+      (Boolean(sessionResult.schBuild?.ok) && Boolean(sessionResult.pcbBuild?.ok)));
 
   return {
-    ok: libGate.ok && placementPlan.unplaced.length === 0 && placementPlan.collisionCount === 0,
-    projectPath: options.projectPath,
-    libGate,
+    ok,
+    projectPath: resolvedProjectPath,
+    libGate: sessionResult.libGate,
+    schBuild: sessionResult.schBuild,
+    pcbBuild: sessionResult.pcbBuild,
     placementPlan,
     handoffMarkdown,
   };
