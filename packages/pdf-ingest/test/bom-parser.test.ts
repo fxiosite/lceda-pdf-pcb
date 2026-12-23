@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { expandDesignators, parseBomRows } from '../src/bom-parser.js';
 
 describe('bom-parser', () => {
-  it('expands comma, Chinese comma, and range designators', () => {
+  it('expands comma, Chinese comma, and range designators, strips sub-units and placeholders', () => {
     expect(expandDesignators('R1,R2')).toEqual(['R1', 'R2']);
     expect(expandDesignators('C3-C6')).toEqual(['C3', 'C4', 'C5', 'C6']);
     expect(expandDesignators('R1、R2; R3')).toEqual(['R1', 'R2', 'R3']);
+    expect(expandDesignators('U4（U4.1,U4.2,U4.3,U4.4）')).toEqual(['U4']);
+    expect(expandDesignators('\\')).toEqual([]);
+    expect(expandDesignators('---')).toEqual([]);
   });
 
   it('auto-detects header row after title row and parses BOM + components', () => {

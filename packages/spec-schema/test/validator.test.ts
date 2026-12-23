@@ -151,4 +151,25 @@ describe('validateDesignSpec (Gate 1)', () => {
     expect(similarWarnings).toHaveLength(1);
     expect(similarWarnings[0].target).toBe('ADC_VOLT <-> ADC_V0LT');
   });
+
+  it('exempts mechanical mounting holes (SCREW1..4) from MISSING_LCSC blockers', () => {
+    const spec = makeBaseSpec();
+    spec.bom.push({
+      item: 3,
+      type: 'M3螺丝',
+      designators: ['SCREW1', 'SCREW2'],
+      qty: 2,
+      footprint: 'M3',
+      value: 'M3',
+      lcsc: null,
+    });
+    spec.components.push(
+      { designator: 'SCREW1', type: 'M3螺丝', value: 'M3', footprint: 'M3', lcsc: null, probeStatus: 'pending' },
+      { designator: 'SCREW2', type: 'M3螺丝', value: 'M3', footprint: 'M3', lcsc: null, probeStatus: 'pending' },
+    );
+
+    const report = validateDesignSpec(spec);
+    expect(report.canProceedToBuild).toBe(true);
+    expect(report.blockers).toHaveLength(0);
+  });
 });

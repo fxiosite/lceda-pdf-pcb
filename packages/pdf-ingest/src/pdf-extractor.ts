@@ -124,17 +124,23 @@ export async function renderPdfPages(
     .map((f) => path.join(outDir, f));
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export function locateDesignatorsInPdf(
   components: ComponentSpec[],
   pages: PdfPageWords[],
 ): DesignatorLocationReport {
   const wordsByText = new Map<string, PdfWordBox[]>();
+  const allWords: PdfWordBox[] = [];
   for (const page of pages) {
     for (const w of page.words) {
       const key = w.text.trim();
       const list = wordsByText.get(key) ?? [];
       list.push(w);
       wordsByText.set(key, list);
+      allWords.push(w);
     }
   }
 
@@ -142,9 +148,17 @@ export function locateDesignatorsInPdf(
   const missing: string[] = [];
 
   for (const comp of components) {
-    const matches = wordsByText.get(comp.designator);
-    if (matches && matches.length > 0) {
-      found[comp.designator] = matches;
+    const exact = wordsByText.get(comp.designator);
+    if (exact && exact.length > 0) {
+      found[comp.designator] = exact;
+      continue;
+    }
+
+    // Fallback: multi-unit sub-part labels in schematic PDF (e.g. U8 -> U8.1 / U8.2 / U8A / U8B)
+    const subUnitRe = new RegExp(`^${escapeRegExp(comp.designator)}(?:\\.\\d+|[A-D])$`);
+    const subMatches = allWords.filter((w) => subUnitRe.test(w.text.trim()));
+    if (subMatches.length > 0) {
+      found[comp.designator] = subMatches;
     } else {
       missing.push(comp.designator);
     }

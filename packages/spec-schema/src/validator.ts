@@ -69,6 +69,12 @@ function isExpectedNetPair(a: string, b: string): boolean {
   return false;
 }
 
+function isMechanicalMountingPart(comp: DesignSpec['components'][number]): boolean {
+  if (/^(SCREW|MOUNT|HOLE|MH)\d*$/i.test(comp.designator)) return true;
+  if (/螺丝|安装孔|定位孔|mounting/i.test(`${comp.type} ${comp.footprint} ${comp.value}`)) return true;
+  return false;
+}
+
 export function validateDesignSpec(
   spec: DesignSpec,
   options: ValidateSpecOptions = {},
@@ -140,8 +146,8 @@ export function validateDesignSpec(
       });
     }
 
-    // 2. Missing LCSC part number check
-    if (comp.lcsc === null) {
+    // 2. Missing LCSC part number check (mechanical mounting holes like SCREW1..4 are exempt)
+    if (comp.lcsc === null && !isMechanicalMountingPart(comp)) {
       pushQuestion({
         id: `MISSING_LCSC_${comp.designator}`,
         severity: 'blocker',

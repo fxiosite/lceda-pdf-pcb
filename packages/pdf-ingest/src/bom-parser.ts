@@ -66,14 +66,29 @@ function detectHeaderRow(rows: unknown[][]): { rowIndex: number; columns: Column
   return null;
 }
 
+const PLACEHOLDER_DESIGNATOR_RE = /^[/\\\-—–_~.\s]+$|^无$|^n\/?a$/i;
+
 /**
  * Expands designator expressions such as "R1,R2", "C3-C9", "R1、R2; R3".
+ * Strips multi-part sub-unit parenthetical lists like "U4（U4.1,U4.2,U4.3,U4.4）" -> ["U4"]
+ * and drops placeholder tokens like "\" or "-".
  */
 export function expandDesignators(raw: string): string[] {
-  const tokens = raw
+  const cleanedRaw = raw.trim();
+  if (!cleanedRaw || PLACEHOLDER_DESIGNATOR_RE.test(cleanedRaw)) {
+    return [];
+  }
+
+  // Collapse multi-unit parenthetical annotations: e.g. "U4（U4.1,U4.2,U4.3,U4.4）" -> "U4"
+  const withoutSubUnits = cleanedRaw.replace(
+    /([A-Za-z]+\d+)\s*[（(][^）)]+[）)]/g,
+    '$1',
+  );
+
+  const tokens = withoutSubUnits
     .split(/[,，、;\s]+/)
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter((s) => s.length > 0 && !PLACEHOLDER_DESIGNATOR_RE.test(s));
 
   const result: string[] = [];
   for (const tok of tokens) {

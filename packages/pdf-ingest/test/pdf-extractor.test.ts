@@ -20,17 +20,25 @@ describe('pdf-extractor', () => {
     expect(pages[0].words[3].text).toBe('USB_D&P');
   });
 
-  it('locates BOM designators in extracted PDF words and reports missing ones', () => {
-    const pages = parsePdfTextBboxXml(SAMPLE_BBOX_XML);
+  it('locates BOM designators including multi-unit sub-parts (e.g. U8 -> U8.1/U8.2)', () => {
+    const pages = parsePdfTextBboxXml(`<!DOCTYPE html>
+<html><body><doc>
+  <page width="841.89" height="595.28">
+    <word xMin="100" yMin="50" xMax="120" yMax="60">R1</word>
+    <word xMin="200" yMin="120" xMax="230" yMax="130">U8.1</word>
+    <word xMin="200" yMin="220" xMax="230" yMax="230">U8.2</word>
+  </page>
+</doc></body></html>`);
     const report = locateDesignatorsInPdf(
       [
         { designator: 'R1', type: 'Res', value: '5.1k', footprint: 'R0603', lcsc: 'C23186', probeStatus: 'pending' },
-        { designator: 'U2', type: 'MCU', value: 'STM32', footprint: 'LQFP-48', lcsc: 'C8734', probeStatus: 'pending' },
+        { designator: 'U8', type: 'OpAmp', value: 'LM358', footprint: 'SOP-8', lcsc: 'C7950', probeStatus: 'pending' },
         { designator: 'C99', type: 'Cap', value: '100nF', footprint: 'C0603', lcsc: 'C14663', probeStatus: 'pending' },
       ],
       pages,
     );
     expect(report.locatedCount).toBe(2);
+    expect(report.found.U8).toHaveLength(2);
     expect(report.missing).toEqual(['C99']);
   });
 });
