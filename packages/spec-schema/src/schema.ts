@@ -44,6 +44,8 @@ export const ComponentSchema = z.object({
   lcsc: LcscIdSchema.nullable(),
   pinCount: z.number().int().min(1).optional(),
   blockId: z.string().min(1).optional(),
+  rotation: z.number().optional(),
+  mirror: z.boolean().optional(),
   displayProps: z.array(z.string().min(1)).optional(),
   probeStatus: z.enum(['pending', 'resolved']).default('pending'),
   resolvedPins: z.record(z.string(), ResolvedPinSchema).optional(),

@@ -70,8 +70,7 @@ export function mapPdfLocationsToSchematicCoords(
   spec: DesignSpec,
   pdfLayout: PdfLayoutInput,
   options: {
-    canvasWidth?: number;
-    canvasHeight?: number;
+    scale?: number;
     margin?: number;
     minSepX?: number;
     minSepY?: number;
@@ -79,11 +78,20 @@ export function mapPdfLocationsToSchematicCoords(
 ): SchematicAnchor[] {
   const pageW = pdfLayout.pageWidth ?? 841.89;
   const pageH = pdfLayout.pageHeight ?? 595.28;
-  const canvasW = options.canvasWidth ?? 2800;
-  const canvasH = options.canvasHeight ?? 1900;
-  const margin = options.margin ?? 200;
-  const minSepX = options.minSepX ?? 150;
-  const minSepY = options.minSepY ?? 130;
+  // Uniform aspect-preserving scale: A4 (842x595 pt) -> ~2190x1550 (10mil units)
+  const scale = options.scale ?? 2.6;
+  const margin = options.margin ?? 150;
+  const minSepX = options.minSepX ?? 70;
+  const minSepY = options.minSepY ?? 55;
+
+  // Map designator -> blockId from spec.blocks[] or component.blockId
+  const blockOfDes = new Map<string, string>();
+  for (const b of spec.blocks) {
+    for (const d of b.components ?? []) blockOfDes.set(d, b.id);
+  }
+  for (const c of spec.components) {
+    if (c.blockId && !blockOfDes.has(c.designator)) blockOfDes.set(c.designator, c.blockId);
+  }
 
   const anchors: SchematicAnchor[] = [];
   let fallbackIdx = 0;
@@ -94,48 +102,40 @@ export function mapPdfLocationsToSchematicCoords(
     let y: number;
 
     if (boxes && boxes.length > 0) {
-      // Average center if multi-unit (e.g. U4.1..U4.4)
       const cx = boxes.reduce((s, b) => s + (b.xMin + b.xMax) / 2, 0) / boxes.length;
       const cy = boxes.reduce((s, b) => s + (b.yMin + b.yMax) / 2, 0) / boxes.length;
-      x = snapToGrid(margin + (cx / pageW) * (canvasW - 2 * margin));
+      x = snapToGrid(margin + cx * scale);
       // Flip Y axis: PDF y=0 is top, schematic y=0 is bottom
-      y = snapToGrid(margin + ((pageH - cy) / pageH) * (canvasH - 2 * margin));
+      y = snapToGrid(margin + (pageH - cy) * scale);
     } else {
       x = snapToGrid(margin + (fallbackIdx % 6) * 240);
       y = snapToGrid(margin + Math.floor(fallbackIdx / 6) * 200);
       fallbackIdx++;
     }
 
+    const blockId = blockOfDes.get(comp.designator);
     anchors.push({
       designator: comp.designator,
       x,
       y,
-      ...(comp.blockId ? { blockId: comp.blockId } : {}),
+      ...(blockId ? { blockId } : {}),
     });
   }
 
-  // Iterative gentle repulsion so adjacent parts in the same module stay grouped
-  // without overlapping each other's symbol bodies.
-  const largeSet = new Set(
-    spec.components
-      .filter((c) => /LQFP|QFP|MCU|STM32|TYPE-C/i.test(`${c.footprint} ${c.type}`))
-      .map((c) => c.designator),
-  );
-
-  for (let iter = 0; iter < 12; iter++) {
+  // Gentle repulsion ONLY between components in the SAME functional block (never push across blocks!)
+  for (let iter = 0; iter < 6; iter++) {
     let moved = false;
     for (let i = 0; i < anchors.length; i++) {
       for (let j = i + 1; j < anchors.length; j++) {
         const a = anchors[i];
         const b = anchors[j];
-        const sepX = largeSet.has(a.designator) || largeSet.has(b.designator) ? minSepX * 1.9 : minSepX;
-        const sepY = largeSet.has(a.designator) || largeSet.has(b.designator) ? minSepY * 2.1 : minSepY;
+        if (a.blockId && b.blockId && a.blockId !== b.blockId) continue;
 
         const dx = b.x - a.x;
         const dy = b.y - a.y;
-        if (Math.abs(dx) < sepX && Math.abs(dy) < sepY) {
-          const pushX = dx === 0 && dy === 0 ? 40 : Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 30 : -30) : 0;
-          const pushY = pushX === 0 ? (dy >= 0 ? 30 : -30) : 0;
+        if (Math.abs(dx) < minSepX && Math.abs(dy) < minSepY) {
+          const pushX = dx === 0 && dy === 0 ? 20 : Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 10 : -10) : 0;
+          const pushY = pushX === 0 ? (dy >= 0 ? 10 : -10) : 0;
           a.x = snapToGrid(a.x - pushX);
           a.y = snapToGrid(a.y - pushY);
           b.x = snapToGrid(b.x + pushX);
@@ -147,6 +147,8 @@ export function mapPdfLocationsToSchematicCoords(
     if (!moved) break;
   }
 
+  // Suppress unused warning on pageW while keeping it available for future clamping
+  void pageW;
   return anchors;
 }
 

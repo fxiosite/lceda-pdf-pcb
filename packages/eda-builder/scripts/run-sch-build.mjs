@@ -121,7 +121,9 @@ for (const c of spec.components) {
   const y = preset ? preset.y : 2200 - Math.floor(fallbackIdx / 6) * 260;
   if (!preset) fallbackIdx++;
 
-  const comp = await eda.sch_PrimitiveComponent.create(dev, x, y, undefined, 0, false, true, true);
+  const rot = typeof c.rotation === 'number' ? c.rotation : 0;
+  const mirror = Boolean(c.mirror);
+  const comp = await eda.sch_PrimitiveComponent.create(dev, x, y, undefined, rot, mirror, true, true);
   if (!comp) throw new Error(`Failed to place ${c.designator} (${c.lcsc})`);
 
   const ac = comp.toAsync();
@@ -145,24 +147,63 @@ for (const c of spec.components) {
     pinList.push(info);
   }
 
+  const minPinX = pinList.length ? Math.min(...pinList.map((p) => p.x)) : x;
+  const maxPinX = pinList.length ? Math.max(...pinList.map((p) => p.x)) : x;
+  const minPinY = pinList.length ? Math.min(...pinList.map((p) => p.y)) : y;
+  const maxPinY = pinList.length ? Math.max(...pinList.map((p) => p.y)) : y;
+
   const sortedByY = [...pinList].sort((a, b) => b.y - a.y || a.x - b.x);
   placed[c.designator] = {
     primitiveId: comp.getState_PrimitiveId(),
     anchorX: x,
     anchorY: y,
+    minPinX,
+    maxPinX,
+    minPinY,
+    maxPinY,
     pins: pinMap,
     sortedPins: sortedByY,
     isDenseIc: pinList.length >= 10,
   };
 }
 
+// Standard 16P/14P USB Type-C numeric pin -> LCSC alphanumeric pin number mapping
+const TYPE_C_14P_MAP = {
+  '1': ['A1B12', 'A1', 'GND'],
+  '2': ['A4B9', 'A4', 'VBUS'],
+  '3': ['B8', 'SBU2'],
+  '4': ['A5', 'CC1'],
+  '5': ['B7', 'DN2'],
+  '6': ['A6', 'DP1'],
+  '7': ['A7', 'DN1'],
+  '8': ['B6', 'DP2'],
+  '9': ['A8', 'SBU1'],
+  '10': ['B5', 'CC2'],
+  '11': ['B4A9', 'B4', 'VBUS'],
+  '12': ['B1A12', 'B1', 'GND'],
+  '13': ['13', 'S1', 'EH'],
+  '14': ['14', 'S2', 'EH'],
+};
+
 function resolvePin(compInfo, pinKey) {
   if (!compInfo) return null;
   const key = String(pinKey);
   if (compInfo.pins[key]) return compInfo.pins[key];
+
+  // Try Type-C alphanumeric pin number / name aliases
+  const aliases = TYPE_C_14P_MAP[key];
+  if (aliases) {
+    for (const alias of aliases) {
+      if (compInfo.pins[alias]) return compInfo.pins[alias];
+      const byAliasName = compInfo.sortedPins.find((p) => p.name.toUpperCase() === alias.toUpperCase());
+      if (byAliasName) return byAliasName;
+    }
+  }
+
   const upper = key.toUpperCase();
   const byName = compInfo.sortedPins.find((p) => p.name.toUpperCase() === upper);
   if (byName) return byName;
+
   const ord = Number.parseInt(key, 10);
   if (Number.isFinite(ord) && ord >= 1 && ord <= compInfo.sortedPins.length) {
     return compInfo.sortedPins[ord - 1];
@@ -171,6 +212,15 @@ function resolvePin(compInfo, pinKey) {
 }
 
 function getOutwardDir(pinInfo, compInfo) {
+  // For multi-pin ICs / connectors (4+ pins), strictly exit horizontally from left/right columns
+  // so corner pins (like U2.48 VDD_3 or USB1.1 GND) NEVER shoot vertically across adjacent pins!
+  if (compInfo.sortedPins.length >= 4 && compInfo.maxPinX > compInfo.minPinX) {
+    if (pinInfo.x <= compInfo.minPinX + 2) return { dx: -1, dy: 0 };
+    if (pinInfo.x >= compInfo.maxPinX - 2) return { dx: 1, dy: 0 };
+    if (pinInfo.y >= compInfo.maxPinY - 2) return { dx: 0, dy: 1 };
+    if (pinInfo.y <= compInfo.minPinY + 2) return { dx: 0, dy: -1 };
+  }
+  // 2-pin passives: exit along the main axis of the 2 pins
   const dx = pinInfo.x - compInfo.anchorX;
   const dy = pinInfo.y - compInfo.anchorY;
   if (Math.abs(dx) >= Math.abs(dy)) {
