@@ -19,6 +19,7 @@ import {
   buildGate2HandoffChecklist,
   planModularPlacement,
   renderGate2HandoffMarkdown,
+  runE2EBuild,
 } from '@pdf2eda/eda-builder';
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
@@ -217,6 +218,41 @@ async function runPlanPcb(
   );
 }
 
+async function runBuild(
+  positional: string[],
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  const specPath = positional[0];
+  const projectPath = getStringFlag(flags, 'project');
+  if (!specPath || !projectPath) {
+    throw new Error('Usage: pdf2eda build <design-spec.json> --project <project.eprj3> [--bin <lceda-pro>]');
+  }
+  const executable = getStringFlag(flags, 'bin');
+  const spec = parseDesignSpec(JSON.parse(await readFile(specPath, 'utf8')) as unknown);
+  const summary = await runE2EBuild(spec, { projectPath, executable });
+
+  const outDir = path.dirname(path.resolve(specPath));
+  await writeFile(path.join(outDir, 'handoff-checklist.md'), summary.handoffMarkdown, 'utf8');
+  console.log(
+    JSON.stringify(
+      {
+        ok: summary.ok,
+        projectPath: summary.projectPath,
+        libGate: {
+          ok: summary.libGate.ok,
+          passedCount: summary.libGate.passedCount,
+          failedCount: summary.libGate.failedCount,
+        },
+        placedCount: summary.placementPlan.placements.length,
+        collisionCount: summary.placementPlan.collisionCount,
+      },
+      null,
+      2,
+    ),
+  );
+  if (!summary.ok) process.exitCode = 2;
+}
+
 async function main(): Promise<void> {
   const [, , cmd, ...rest] = process.argv;
   const { positional, flags } = parseFlags(rest);
@@ -234,6 +270,9 @@ async function main(): Promise<void> {
     case 'plan-pcb':
       await runPlanPcb(positional, flags);
       break;
+    case 'build':
+      await runBuild(positional, flags);
+      break;
     default:
       console.log(`pdf2eda CLI (schema v${SCHEMA_VERSION})`);
       console.log('Commands:');
@@ -241,6 +280,7 @@ async function main(): Promise<void> {
       console.log('  pdf2eda check-spec <design-spec.json> [--out-md <gate1-review.md>]');
       console.log('  pdf2eda approve <design-spec.json> --answers <answers.json> [--out <locked.json>]');
       console.log('  pdf2eda plan-pcb <design-spec.json> [--out <dir>]');
+      console.log('  pdf2eda build <design-spec.json> --project <project.eprj3> [--bin <lceda-pro>]');
       break;
   }
 }

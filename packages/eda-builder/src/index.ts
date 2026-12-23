@@ -6,3 +6,4 @@ export * from './sch-verify.js';
 export * from './pcb-setup.js';
 export * from './pcb-route.js';
 export * from './handoff.js';
+export * from './e2e-driver.js';
