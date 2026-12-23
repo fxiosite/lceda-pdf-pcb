@@ -223,23 +223,26 @@ async function runBuild(
   flags: Record<string, string | boolean>,
 ): Promise<void> {
   const specPath = positional[0];
-  const projectPath = getStringFlag(flags, 'project');
-  if (!specPath || !projectPath) {
-    throw new Error('Usage: pdf2eda build <design-spec.json> --project <project.eprj3> [--bin <lceda-pro>]');
+  if (!specPath) {
+    throw new Error('Usage: pdf2eda build <design-spec.json> [--project <project.eprj3>] [--bin <lceda-pro>]');
   }
+  const projectPath = getStringFlag(flags, 'project');
   const executable = getStringFlag(flags, 'bin');
   const spec = parseDesignSpec(JSON.parse(await readFile(specPath, 'utf8')) as unknown);
   const summary = await runE2EBuild(spec, { projectPath, executable });
 
   const outDir = path.dirname(path.resolve(specPath));
+  await writeFile(path.join(outDir, 'lib-gate-report.json'), JSON.stringify(summary.libGate, null, 2), 'utf8');
+  await writeFile(path.join(outDir, 'pcb-plan.json'), JSON.stringify(summary.placementPlan, null, 2), 'utf8');
   await writeFile(path.join(outDir, 'handoff-checklist.md'), summary.handoffMarkdown, 'utf8');
   console.log(
     JSON.stringify(
       {
         ok: summary.ok,
-        projectPath: summary.projectPath,
+        projectPath: summary.projectPath ?? '(bare headless session)',
         libGate: {
           ok: summary.libGate.ok,
+          totalLcscCount: summary.libGate.totalLcscCount,
           passedCount: summary.libGate.passedCount,
           failedCount: summary.libGate.failedCount,
         },

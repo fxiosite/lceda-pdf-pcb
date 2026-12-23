@@ -27,7 +27,7 @@ describe('LcedaSessionManager', () => {
     expect(runner.closeSession).toHaveBeenCalledWith('sess-001', true);
   });
 
-  it('refuses to open project if doctor reports version mismatch or disconnected', async () => {
+  it('closes session and throws if doctor reports disconnected after open', async () => {
     const runner = createMockRunner();
     runner.doctor = vi.fn().mockResolvedValue({
       ok: true,
@@ -38,6 +38,6 @@ describe('LcedaSessionManager', () => {
     await expect(mgr.withHeadlessSession('/tmp/demo.eprj3', async () => 'ok')).rejects.toThrow(
       /unhealthy/,
     );
-    expect(runner.openProject).not.toHaveBeenCalled();
+    expect(runner.closeSession).toHaveBeenCalledWith('sess-001', true);
   });
 });

@@ -10,14 +10,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTS_DIR = path.resolve(__dirname, '../scripts');
 
 export interface E2EBuildOptions {
-  projectPath: string;
+  projectPath?: string;
   runner?: LcedaCliRunner;
   executable?: string;
 }
 
 export interface E2EBuildSummary {
   ok: boolean;
-  projectPath: string;
+  projectPath?: string;
   libGate: LibGateReport;
   placementPlan: ModularPlacementPlan;
   handoffMarkdown: string;

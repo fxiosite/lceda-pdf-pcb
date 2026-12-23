@@ -41,7 +41,7 @@ export interface FormatValidateValue {
 
 export interface LcedaCliRunner {
   doctor(): Promise<CliEnvelope<DoctorValue>>;
-  openProject(projectPath: string, headless?: boolean): Promise<CliEnvelope<{ sessionId: string }>>;
+  openProject(projectPath?: string, headless?: boolean): Promise<CliEnvelope<{ sessionId: string }>>;
   listSessions(): Promise<CliEnvelope<SessionInfo[]>>;
   closeSession(sessionId: string, destroy?: boolean): Promise<CliEnvelope<unknown>>;
   invoke<T = unknown>(
@@ -72,12 +72,12 @@ export class RealLcedaCliRunner implements LcedaCliRunner {
     return this.runJson<DoctorValue>(['doctor'], 30_000);
   }
 
-  openProject(projectPath: string, headless = true): Promise<CliEnvelope<{ sessionId: string }>> {
-    const normalized = projectPath.replace(/\\/g, '/');
-    return this.runJson<{ sessionId: string }>(
-      ['open', '--path', normalized, '--headless', headless ? 'true' : 'false'],
-      60_000,
-    );
+  openProject(projectPath?: string, headless = true): Promise<CliEnvelope<{ sessionId: string }>> {
+    const args = ['open', '--headless', headless ? 'true' : 'false'];
+    if (projectPath) {
+      args.push('--path', projectPath.replace(/\\/g, '/'));
+    }
+    return this.runJson<{ sessionId: string }>(args, 60_000);
   }
 
   listSessions(): Promise<CliEnvelope<SessionInfo[]>> {
@@ -141,16 +141,18 @@ export class LcedaSessionManager {
   }
 
   async withHeadlessSession<T>(
-    projectPath: string,
+    projectPath: string | undefined,
     fn: (sessionId: string) => Promise<T>,
   ): Promise<T> {
-    await this.assertHealthy();
     const opened = await this.runner.openProject(projectPath, true);
     if (!opened.ok || !opened.value?.sessionId) {
-      throw new Error(`Failed to open project "${projectPath}": ${opened.error?.message ?? 'unknown'}`);
+      throw new Error(
+        `Failed to open session (${projectPath ?? 'blank'}): ${opened.error?.message ?? 'unknown'}`,
+      );
     }
     const { sessionId } = opened.value;
     try {
+      await this.assertHealthy();
       return await fn(sessionId);
     } finally {
       await this.runner.closeSession(sessionId, true).catch(() => {

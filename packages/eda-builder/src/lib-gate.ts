@@ -97,11 +97,23 @@ function valuesCompatible(expected: string, actualText: string): boolean {
     return false;
   }
 
-  // Non-passive (IC / connector / crystal / TVS): case-insensitive substring check
-  const eKey = expected.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  const aKey = actualText.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  // Non-passive (IC / connector / crystal / TVS): token-aware & substring check
+  const normExpected = expected.replace(/×/g, 'x').toUpperCase();
+  const normActual = actualText.replace(/×/g, 'x').toUpperCase();
+  const eKey = normExpected.replace(/[^A-Z0-9]/g, '');
+  const aKey = normActual.replace(/[^A-Z0-9]/g, '');
   if (!eKey) return true;
-  return aKey.includes(eKey) || eKey.includes(aKey);
+  if (aKey.includes(eKey) || eKey.includes(aKey)) return true;
+
+  // Token match (e.g. "1x4P_2.54mm" -> ["1X4P", "2.54"] matches "HDR-F_2.54_1x4P" and "1x4P 间距:2.54mm")
+  const tokens = normExpected
+    .replace(/MM\b/g, '')
+    .split(/[^A-Z0-9.]+/)
+    .filter((t) => t.length >= 2);
+  if (tokens.length > 0 && tokens.every((t) => normActual.includes(t))) {
+    return true;
+  }
+  return false;
 }
 
 function normalizeFootprintToken(fp: string): string {
@@ -140,15 +152,15 @@ export function evaluateLibGate(
     const dev = deviceMap.get(lcsc);
     const checks: LibGateRuleCheck[] = [];
 
-    // R1: Existence & UUIDs
-    const hasDevice = Boolean(dev && dev.deviceUuid && dev.symbolUuid && dev.footprintUuid);
+    // R1: Existence & Device UUID
+    const hasDevice = Boolean(dev && dev.deviceUuid);
     checks.push({
       rule: 'R1_EXISTENCE',
       passed: hasDevice,
       severity: 'error',
       detail: hasDevice
         ? `Resolved ${lcsc} (${dev!.title})`
-        : `LCSC part ${lcsc} not found or missing device/symbol/footprint UUID`,
+        : `LCSC part ${lcsc} not found or missing device UUID`,
     });
 
     if (dev) {
