@@ -1,0 +1,154 @@
+import { describe, expect, it } from 'vitest';
+import { parseDesignSpec } from '../src/schema.js';
+import { validateDesignSpec } from '../src/validator.js';
+
+function makeBaseSpec() {
+  return parseDesignSpec({
+    meta: {
+      projectName: 'Validator-Test',
+      schematicName: 'SCH1',
+      pcbName: 'PCB1',
+      sourcePdf: 'demo.pdf',
+    },
+    bom: [
+      {
+        item: 1,
+        type: 'Resistor',
+        designators: ['R1', 'R2'],
+        qty: 2,
+        footprint: 'R0603',
+        value: '5.1k',
+        lcsc: 'C23186',
+      },
+      {
+        item: 2,
+        type: 'LDO',
+        designators: ['U1'],
+        qty: 1,
+        footprint: 'SOT-23-5',
+        value: 'TLV75733',
+        lcsc: 'C485517',
+      },
+    ],
+    components: [
+      { designator: 'R1', type: 'Resistor', value: '5.1k', footprint: 'R0603', lcsc: 'C23186', pinCount: 2 },
+      { designator: 'R2', type: 'Resistor', value: '5.1k', footprint: 'R0603', lcsc: 'C23186', pinCount: 2 },
+      { designator: 'U1', type: 'LDO', value: 'TLV75733', footprint: 'SOT-23-5', lcsc: 'C485517', pinCount: 5 },
+    ],
+    nets: [
+      {
+        name: '+5V',
+        isPower: true,
+        pins: [
+          { designator: 'U1', pin: '1' },
+          { designator: 'U1', pin: '3' },
+        ],
+      },
+      {
+        name: '3V3',
+        isPower: true,
+        pins: [
+          { designator: 'U1', pin: '5' },
+          { designator: 'R1', pin: '1' },
+        ],
+      },
+      {
+        name: 'CC1',
+        pins: [
+          { designator: 'R1', pin: '2' },
+          { designator: 'R2', pin: '1' },
+        ],
+      },
+      {
+        name: 'GND',
+        isGround: true,
+        pins: [
+          { designator: 'U1', pin: '2' },
+          { designator: 'R2', pin: '2' },
+        ],
+      },
+    ],
+    ncPins: [{ designator: 'U1', pin: '4', reason: 'LDO NC pin' }],
+  });
+}
+
+describe('validateDesignSpec (Gate 1)', () => {
+  it('passes cleanly when BOM, pins, and nets are conserved', () => {
+    const report = validateDesignSpec(makeBaseSpec());
+    expect(report.ok).toBe(true);
+    expect(report.canProceedToBuild).toBe(true);
+    expect(report.blockers).toHaveLength(0);
+    expect(report.warnings).toHaveLength(0);
+  });
+
+  it('flags missing LCSC C-ID as a blocker until resolved by human review', () => {
+    const spec = makeBaseSpec();
+    spec.components[0].lcsc = null;
+
+    const blocked = validateDesignSpec(spec);
+    expect(blocked.canProceedToBuild).toBe(false);
+    expect(blocked.blockers.some((b) => b.category === 'MISSING_LCSC' && b.target === 'R1')).toBe(true);
+
+    // Human resolves via gate1OpenQuestions
+    spec.humanReview.gate1OpenQuestions.push({
+      id: 'MISSING_LCSC_R1',
+      severity: 'blocker',
+      category: 'MISSING_LCSC',
+      target: 'R1',
+      message: 'Confirmed',
+      resolution: 'Use C23186',
+    });
+    const unblocked = validateDesignSpec(spec);
+    expect(unblocked.canProceedToBuild).toBe(true);
+    expect(unblocked.resolvedQuestions).toHaveLength(1);
+  });
+
+  it('detects pin conflict (pin both connected and NC) and unaccounted pins', () => {
+    const spec = makeBaseSpec();
+    // Mark U1.5 as NC even though it is connected to 3V3, and drop U1.4 from ncPins
+    spec.ncPins = [{ designator: 'U1', pin: '5' }];
+
+    const report = validateDesignSpec(spec);
+    expect(report.canProceedToBuild).toBe(false);
+    expect(report.blockers.some((b) => b.category === 'PIN_CONFLICT' && b.target === 'U1.5')).toBe(true);
+  });
+
+  it('warns on single-character net name typo while allowing expected diff/indexed pairs', () => {
+    const spec = makeBaseSpec();
+    spec.nets.push(
+      {
+        name: 'USB_D+',
+        pins: [
+          { designator: 'R1', pin: '1' },
+          { designator: 'R2', pin: '1' },
+        ],
+      },
+      {
+        name: 'USB_D-',
+        pins: [
+          { designator: 'R1', pin: '2' },
+          { designator: 'R2', pin: '2' },
+        ],
+      },
+      {
+        name: 'ADC_VOLT',
+        pins: [
+          { designator: 'R1', pin: '1' },
+          { designator: 'R2', pin: '2' },
+        ],
+      },
+      {
+        name: 'ADC_V0LT', // typo: 0 instead of O
+        pins: [
+          { designator: 'R1', pin: '2' },
+          { designator: 'R2', pin: '1' },
+        ],
+      },
+    );
+
+    const report = validateDesignSpec(spec);
+    const similarWarnings = report.warnings.filter((w) => w.category === 'SIMILAR_NET_NAME');
+    expect(similarWarnings).toHaveLength(1);
+    expect(similarWarnings[0].target).toBe('ADC_VOLT <-> ADC_V0LT');
+  });
+});

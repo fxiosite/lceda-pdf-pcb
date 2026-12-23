@@ -1,0 +1,20 @@
+{
+  "name": "lceda-pdf-pcb",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Human-in-the-loop PDF schematic to JLCEDA Pro (.eprj3) electronic archive & PCB baseline generator",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "build": "pnpm -r build"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

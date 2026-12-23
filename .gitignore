@@ -1,0 +1,27 @@
+# Dependencies & build
+node_modules/
+dist/
+build/
+coverage/
+.turbo/
+.tsbuildinfo
+
+# Local reference exam/benchmark PDFs & BOMs (do NOT commit)
+ref-doc
+ref-doc/
+
+# Local working / runtime outputs
+work/
+out/
+tmp/
+*.epro2
+*.eprj3
+*.log
+.lceda-session*
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
