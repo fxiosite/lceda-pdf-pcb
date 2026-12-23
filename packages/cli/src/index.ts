@@ -229,8 +229,9 @@ async function runBuild(
   const projectPath = getStringFlag(flags, 'project');
   const executable = getStringFlag(flags, 'bin');
   const autoRoute = flags.autoroute === true;
+  const generateEprj3 = flags['lib-only'] !== true;
   const spec = parseDesignSpec(JSON.parse(await readFile(specPath, 'utf8')) as unknown);
-  const summary = await runE2EBuild(spec, { projectPath, executable, autoRoute });
+  const summary = await runE2EBuild(spec, { projectPath, executable, autoRoute, generateEprj3 });
 
   const outDir = path.dirname(path.resolve(specPath));
   await writeFile(path.join(outDir, 'lib-gate-report.json'), JSON.stringify(summary.libGate, null, 2), 'utf8');
