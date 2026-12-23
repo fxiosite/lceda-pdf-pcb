@@ -15,6 +15,11 @@ import {
   renderGate1Markdown,
   renderPdfPages,
 } from '@pdf2eda/pdf-ingest';
+import {
+  buildGate2HandoffChecklist,
+  planModularPlacement,
+  renderGate2HandoffMarkdown,
+} from '@pdf2eda/eda-builder';
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
@@ -175,6 +180,43 @@ async function runApprove(
   }
 }
 
+async function runPlanPcb(
+  positional: string[],
+  flags: Record<string, string | boolean>,
+): Promise<void> {
+  const specPath = positional[0];
+  if (!specPath) throw new Error('Usage: pdf2eda plan-pcb <design-spec.json> [--out <dir>]');
+  const outDir = getStringFlag(flags, 'out') ?? path.dirname(path.resolve(specPath));
+  await mkdir(outDir, { recursive: true });
+
+  const spec = parseDesignSpec(JSON.parse(await readFile(specPath, 'utf8')) as unknown);
+  const placementPlan = planModularPlacement(spec);
+  const checklist = buildGate2HandoffChecklist(spec);
+  const handoffMd = renderGate2HandoffMarkdown(spec, checklist, placementPlan);
+
+  const planOut = path.join(outDir, 'pcb-plan.json');
+  const handoffOut = path.join(outDir, 'handoff-checklist.md');
+  await writeFile(planOut, JSON.stringify(placementPlan, null, 2), 'utf8');
+  await writeFile(handoffOut, handoffMd, 'utf8');
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: placementPlan.unplaced.length === 0 && placementPlan.collisionCount === 0,
+        projectName: spec.meta.projectName,
+        boardOutline: `${placementPlan.setup.outline.widthMm}x${placementPlan.setup.outline.heightMm}mm`,
+        placedCount: placementPlan.placements.length,
+        unplacedCount: placementPlan.unplaced.length,
+        collisionCount: placementPlan.collisionCount,
+        handoffItems: checklist.length,
+        outputs: { planOut, handoffOut },
+      },
+      null,
+      2,
+    ),
+  );
+}
+
 async function main(): Promise<void> {
   const [, , cmd, ...rest] = process.argv;
   const { positional, flags } = parseFlags(rest);
@@ -189,12 +231,16 @@ async function main(): Promise<void> {
     case 'approve':
       await runApprove(positional, flags);
       break;
+    case 'plan-pcb':
+      await runPlanPcb(positional, flags);
+      break;
     default:
       console.log(`pdf2eda CLI (schema v${SCHEMA_VERSION})`);
       console.log('Commands:');
       console.log('  pdf2eda ingest --pdf <sch.pdf> [--bom <bom.xlsx>] [--out <dir>] [--render]');
       console.log('  pdf2eda check-spec <design-spec.json> [--out-md <gate1-review.md>]');
       console.log('  pdf2eda approve <design-spec.json> --answers <answers.json> [--out <locked.json>]');
+      console.log('  pdf2eda plan-pcb <design-spec.json> [--out <dir>]');
       break;
   }
 }
