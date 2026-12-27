@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { LcedaSessionManager, type LcedaCliRunner } from '../src/session.js';
+import path from 'node:path';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { LcedaSessionManager, RealLcedaCliRunner, type LcedaCliRunner } from '../src/session.js';
 
 function createMockRunner(): LcedaCliRunner {
   return {
@@ -13,6 +16,37 @@ function createMockRunner(): LcedaCliRunner {
 }
 
 describe('LcedaSessionManager', () => {
+  it.each([
+    ['./demo.eprj3', path.resolve('demo.eprj3')],
+    ['C:\\Projects\\demo.eprj3', 'c:/projects/demo.eprj3'],
+  ])('rejects an active project addressed as %s', async (requested, active) => {
+    const runner = createMockRunner();
+    vi.mocked(runner.listSessions).mockResolvedValue({
+      ok: true, value: [{ sessionId: 'existing', path: active }],
+    });
+    await expect(new LcedaSessionManager(runner).withHeadlessSession(requested, vi.fn()))
+      .rejects.toThrow(/already open/);
+    expect(runner.openProject).not.toHaveBeenCalled();
+  });
+
+  it('destroys the new session when recording open fails', async ({ onTestFinished }) => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'session-'));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const executable = path.join(dir, 'fake-cli');
+    await writeFile(executable, '#!/bin/sh\necho \'{"ok":true,"value":{"sessionId":"new"}}\'\n', { mode: 0o700 });
+    const runner = new RealLcedaCliRunner(executable, executable);
+    vi.spyOn(runner, 'doctor').mockResolvedValue({
+      ok: true, value: { connected: true, versionMatch: true },
+    });
+    vi.spyOn(runner, 'listSessions').mockResolvedValue({ ok: true, value: [] });
+    const close = vi.spyOn(runner, 'closeSession').mockResolvedValue({ ok: true });
+    const work = vi.fn();
+    await expect(new LcedaSessionManager(runner).withHeadlessSession(undefined, work))
+      .rejects.toThrow(/EEXIST/);
+    expect(work).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledWith('new', true);
+  });
+
   it('always closes headless session with --destroy even when callback throws', async () => {
     const runner = createMockRunner();
     const mgr = new LcedaSessionManager(runner);

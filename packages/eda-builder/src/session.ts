@@ -7,6 +7,7 @@ const execFileAsync = promisify(execFile);
 
 export interface CliEnvelope<T = unknown> {
   ok: boolean;
+  evidenceError?: Error;
   value?: T;
   error?: {
     code?: string;
@@ -85,11 +86,19 @@ export class RealLcedaCliRunner implements LcedaCliRunner {
       }));
       throw error;
     }
-    await record('.json', trimmed);
     if (!trimmed) {
+      await record('.json', trimmed);
       return { ok: false, error: { code: 'EMPTY_STDOUT', message: 'lceda-pro returned empty output' } };
     }
-    return JSON.parse(trimmed) as CliEnvelope<T>;
+    const result = JSON.parse(trimmed) as CliEnvelope<T>;
+    try {
+      await record('.json', trimmed);
+    } catch (error) {
+      // Let the headless session manager take ownership before reporting the failure.
+      if (cliArgs[0] !== 'open' || cliArgs.includes('--no-headless') || !result.ok) throw error;
+      result.evidenceError = error as Error;
+    }
+    return result;
   }
 
   doctor(): Promise<CliEnvelope<DoctorValue>> {
@@ -148,6 +157,14 @@ export class RealLcedaCliRunner implements LcedaCliRunner {
  * Safe session lifecycle manager: verifies doctor health, opens a dedicated headless session,
  * and ALWAYS closes it with `--destroy` in `finally` (never touches `origin: "user"` sessions).
  */
+function normalizeProjectPath(value: string): string {
+  const normalized = value.replace(/\\/g, '/');
+  if (process.platform === 'win32' || /^[A-Za-z]:\//.test(normalized)) {
+    return path.win32.resolve(normalized).toLowerCase();
+  }
+  return path.resolve(normalized);
+}
+
 export class LcedaSessionManager {
   constructor(private readonly runner: LcedaCliRunner) {}
 
@@ -176,7 +193,9 @@ export class LcedaSessionManager {
     }
     const before = await this.runner.listSessions();
     if (!before.ok || !Array.isArray(before.value)) throw new Error('Cannot list sessions');
-    if (projectPath && before.value.some((s) => s.status !== 'closed' && s.path === projectPath)) {
+    const requested = projectPath && normalizeProjectPath(projectPath);
+    if (requested && before.value.some((s) =>
+      s.status !== 'closed' && s.path && normalizeProjectPath(s.path) === requested)) {
       throw new Error('Project already open. Refusing to overwrite an active session.');
     }
     const opened = await this.runner.openProject(projectPath, true);
@@ -191,6 +210,7 @@ export class LcedaSessionManager {
     }
     let failed = false;
     try {
+      if (opened.evidenceError) throw opened.evidenceError;
       await this.assertHealthy();
       return await fn(sessionId);
     } catch (error) {
