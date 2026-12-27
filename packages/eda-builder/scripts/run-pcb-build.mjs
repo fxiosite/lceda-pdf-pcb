@@ -21,21 +21,38 @@ const pcbUuid = pcbs[0].uuid;
 const boards = await eda.dmt_Board.getAllBoardsInfo();
 const linked = (boards || []).find((b) => b.schematic?.uuid === schUuid && b.pcb?.uuid === pcbUuid);
 if (!linked) {
-  for (const b of boards || []) {
-    await eda.dmt_Board.deleteBoard(b.name);
-  }
-  await eda.dmt_Project.waitForReady();
+  if (boards?.length) throw new Error('Existing board links do not match the selected schematic and PCB');
   await eda.dmt_Board.createBoard(schUuid, pcbUuid);
   await eda.dmt_Project.waitForReady();
-  await new Promise((r) => eda.sys_Timer.setTimeoutTimer('wait-link-' + Math.random(), 1000, r));
 }
 
 const tabId = await eda.dmt_EditorControl.openDocument(pcbUuid);
-await eda.dmt_EditorControl.waitForDocumentReady(tabId);
+if (!tabId || !(await eda.dmt_EditorControl.waitForDocumentReady(tabId))) throw new Error('PCB not ready');
 
 // 1. Import schematic changes into PCB
-await eda.pcb_Document.importChanges(schUuid, true);
-await new Promise((r) => eda.sys_Timer.setTimeoutTimer('wait-imp-' + Math.random(), 2000, r));
+const imported = await eda.pcb_Document.importChanges(undefined, true);
+if (imported === false || imported?.ok === false) throw new Error('PCB import failed');
+
+async function poll(read, ready, timeoutMs, label) {
+  const deadline = Date.now() + timeoutMs;
+  do {
+    const value = await read();
+    if (ready(value)) return value;
+    await new Promise((resolve) => eda.sys_Timer.setTimeoutTimer('poll-' + Math.random(), 250, resolve));
+  } while (Date.now() < deadline);
+  throw new Error(label + ' timed out');
+}
+
+const planned = new Set(placementPlan.placements.map((p) => p.designator));
+if (planned.size !== placementPlan.placements.length || !planned.size) throw new Error('Invalid placement plan');
+const allComps = await poll(
+  () => eda.pcb_PrimitiveComponent.getAll(),
+  (items) => {
+    const actual = new Set((items ?? []).map((c) => c.getState_Designator()));
+    return items?.length === planned.size && actual.size === planned.size && [...actual].every((d) => planned.has(d));
+  },
+  15000, 'PCB component reconciliation',
+);
 
 // 2. Replace board outline on Layer 11
 const oldPolys = await eda.pcb_PrimitivePolyline.getAll();
@@ -50,7 +67,8 @@ if (Math.abs(center.y - H / 2) > 50) {
   poly = eda.pcb_MathPolygon.createPolygon(['R', 0, 0, W, H, 0, R]);
   center = poly.getCenter();
 }
-await eda.pcb_PrimitivePolyline.create('', 11, poly, 10, false);
+const border = await eda.pcb_PrimitivePolyline.create('', 11, poly, outline.lineWidthMm * MM, Boolean(outline.locked));
+if (!border) throw new Error('Board outline creation failed');
 
 // 3. Apply modular placement coordinates
 const posByDes = {};
@@ -58,7 +76,7 @@ for (const p of placementPlan.placements || []) {
   posByDes[p.designator] = p;
 }
 
-const allComps = await eda.pcb_PrimitiveComponent.getAll();
+
 let moved = 0;
 const missingInPlan = [];
 for (const c of allComps || []) {
@@ -72,25 +90,49 @@ for (const c of allComps || []) {
   ac.setState_X(pos.xMm * MM);
   ac.setState_Y(pos.yMm * MM);
   ac.setState_Rotation(pos.rotationDeg || 0);
+  if (pos.locked) ac.setState_PrimitiveLock(true);
   await ac.done();
   moved++;
 }
 
 await eda.pcb_Document.zoomToBoardOutline();
-await eda.pcb_Document.save();
+if ((await eda.pcb_Document.save()) === false) throw new Error('PCB save failed');
 
 // Stage 1 Layout DRC
 const stage1Raw = await eda.pcb_Drc.check(true, false, true);
+// Routing is still pending. Only incomplete connections are expected at this point.
+if (!Array.isArray(stage1Raw)) throw new Error('Missing layout DRC details');
+const layoutErrors = stage1Raw.filter((group) => group.name !== 'Connection Error');
+if (layoutErrors.length) {
+  return { ok: false, stage: 'placement', layoutErrors, moved, totalComps: allComps.length, missingInPlan };
+}
 
 // 4. Optional Auto-route + Top/Bottom GND Copper Pour
 const doAutoRoute = Boolean(__CLI__.args && __CLI__.args.autoRoute);
 let routeRes = null;
 if (doAutoRoute) {
   await eda.pcb_Document.clearRouting();
-  routeRes = await eda.pcb_Document.autoRouting({
-    cornerStyle: EPCB_AutoRoutingCornerStyle.DEGREE_45,
+  const job = await eda.pcb_Document.startAutoRouting({
     optimization: EPCB_AutoRoutingOptimization.COMPLETION,
   });
+  if (!job?.jobId) throw new Error('Router did not return a job ID');
+  try {
+    routeRes = await poll(
+      () => eda.pcb_Document.getAutoJobStatus(job.jobId),
+      (jobState) => {
+        const state = jobState?.status ?? jobState?.state;
+        if (!state || state === 'failed' || state === 'canceled') {
+          throw new Error('Routing failed: ' + JSON.stringify(jobState));
+        }
+        if (state === 'completed' && jobState.partial) throw new Error('Partial auto-routing result');
+        return state === 'completed';
+      },
+      600000, 'Auto-routing',
+    );
+  } catch (error) {
+    await eda.pcb_Document.cancelAutoJob(job.jobId).catch(() => {});
+    throw error;
+  }
 }
 
 const oldPours = await eda.pcb_PrimitivePour.getAll();
@@ -112,18 +154,41 @@ const pourBot = await eda.pcb_PrimitivePour.create('GND', 2, pourPoly, 'solid', 
 if (pourTop?.rebuildCopperRegion) await pourTop.rebuildCopperRegion();
 if (pourBot?.rebuildCopperRegion) await pourBot.rebuildCopperRegion();
 
-await new Promise((r) => eda.sys_Timer.setTimeoutTimer('wait-pour-' + Math.random(), 1000, r));
 await eda.pcb_Document.zoomToBoardOutline();
-await eda.pcb_Document.save();
+if ((await eda.pcb_Document.save()) === false) throw new Error('PCB save failed');
 
 const lines = await eda.pcb_PrimitiveLine.getAll();
 const vias = await eda.pcb_PrimitiveVia.getAll();
+// Editor DRC may be configured more loosely than the design specification.
+const rules = placementPlan.setup.rules;
+const undersized = [];
+const minimum = (item, kind, measured, required) => {
+  if (!Number.isFinite(measured) || measured + 0.0001 < required) {
+    undersized.push({ id: item.getState_PrimitiveId(), kind, measured, required });
+  }
+};
+if (rules) {
+  for (const line of lines ?? []) {
+    if (![1, 2].includes(line.getState_Layer())) continue;
+    const power = rules.powerNets.includes(line.getState_Net());
+    minimum(line, 'width', line.getState_LineWidth(),
+      power ? Math.max(rules.minTrackWidthMil, rules.powerMinWidthMil) : rules.minTrackWidthMil);
+  }
+  for (const via of vias ?? []) {
+    minimum(via, 'diameter', via.getState_Diameter(), rules.minViaOuterMil);
+    minimum(via, 'hole', via.getState_HoleDiameter(), rules.minViaInnerMil);
+  }
+}
 const ratlines = await eda.pcb_Document.getRatlines();
+const ratlineCount = Array.isArray(ratlines) ? ratlines.length : ratlines?.total ?? ratlines;
 const drcStrict = await eda.pcb_Drc.check(true, false, false);
 const drcDetail = await eda.pcb_Drc.check(true, false, true);
 
 return {
-  ok: true,
+  ok: !undersized.length && Array.isArray(lines) && Array.isArray(vias) && Array.isArray(drcDetail) && drcDetail.every((group) => group.name === 'Connection Error') &&
+    moved === planned.size && !missingInPlan.length &&
+    (!doAutoRoute || (drcStrict === true && ratlineCount === 0)),
+  undersized,
   autoRouted: doAutoRoute,
   totalComps: (allComps || []).length,
   moved,
@@ -132,7 +197,7 @@ return {
   routeRes,
   lineCount: lines?.length || 0,
   viaCount: vias?.length || 0,
-  ratlineCount: Array.isArray(ratlines) ? ratlines.length : (ratlines?.total ?? ratlines),
+  ratlineCount,
   drcStrict,
   drcDetailCount: Array.isArray(drcDetail) ? drcDetail.length : drcDetail,
   drcDetailSample: Array.isArray(drcDetail) ? drcDetail.slice(0, 10) : drcDetail,

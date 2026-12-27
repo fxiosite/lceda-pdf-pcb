@@ -125,6 +125,8 @@ export const PlacementHintSchema = z.object({
   designators: z.array(z.string().min(1)).min(1),
   rule: z.enum(['edge', 'near', 'decoupling', 'group']),
   target: z.string().min(1).optional(),
+  // Measured PCB pad offset relative to the unrotated target anchor, never schematic coordinates.
+  targetOffsetMm: z.object({ x: z.number().finite(), y: z.number().finite() }).optional(),
   note: z.string().optional(),
 });
 

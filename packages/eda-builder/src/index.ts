@@ -8,3 +8,4 @@ export * from './pcb-route.js';
 export * from './handoff.js';
 export * from './net-merger.js';
 export * from './e2e-driver.js';
+export * from './pcb-audit.js';

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseDesignSpec } from '../src/schema.js';
-import { diffNetlists } from '../src/netlist-diff.js';
+import { validateDesignSpec } from '../src/validator.js';
+import { mergeNetPorts, diffNetlists } from '../src/netlist-diff.js';
 
 function makeDiffSpec() {
   return parseDesignSpec({
@@ -96,5 +97,26 @@ describe('diffNetlists', () => {
     expect(report.mismatchedNets).toHaveLength(1);
     expect(report.mismatchedNets[0].missingPins).toEqual(['U3.1']);
     expect(report.mismatchedNets[0].extraPins).toEqual(['U3.3']);
+  });
+});
+
+describe('physical connectivity', () => {
+  it('merges chained ports without mutating the source specification', () => {
+    const spec = makeDiffSpec();
+    spec.netPorts.push({ ...spec.netPorts[0], fromNet: 'ADC_CURRENT', toNet: 'OSC_IN' });
+    const nets = mergeNetPorts(spec);
+    expect(nets).toHaveLength(2);
+    expect(nets[0].pins).toHaveLength(4);
+    expect(spec.nets[0].pins).toHaveLength(1);
+  });
+
+  it('rejects a symbolic and numeric reference to the same pin on independent nets', () => {
+    const spec = makeDiffSpec();
+    spec.nets[0].pins.push({ designator: 'X1', pin: '1', pinRefType: 'numeric' });
+    expect(validateDesignSpec(spec).blockers).toContainEqual(
+      expect.objectContaining({ category: 'PIN_CONFLICT', target: 'X1.1' }),
+    );
+    spec.netPorts.push({ ...spec.netPorts[0], toNet: 'OSC_IN' });
+    expect(validateDesignSpec(spec).blockers.filter((q) => q.category === 'PIN_CONFLICT')).toEqual([]);
   });
 });

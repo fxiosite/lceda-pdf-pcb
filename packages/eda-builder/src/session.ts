@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -14,15 +16,16 @@ export interface CliEnvelope<T = unknown> {
 
 export interface DoctorValue {
   connected: boolean;
-  versionMatch: boolean;
+  versionMatch: boolean | null;
   clientVersion?: string;
   apiVersion?: string;
 }
 
 export interface SessionInfo {
   sessionId: string;
+  status?: string;
   origin?: 'cli' | 'user' | string;
-  path?: string;
+  path?: string | null;
 }
 
 export interface FormatValidateValue {
@@ -54,14 +57,35 @@ export interface LcedaCliRunner {
 }
 
 export class RealLcedaCliRunner implements LcedaCliRunner {
-  constructor(private readonly executable = process.env.LCEDA_PRO_BIN ?? 'lceda-pro') {}
+  private sequence = 0;
+
+  constructor(
+    private readonly executable = process.env.LCEDA_PRO_BIN ?? 'lceda-pro',
+    private readonly evidenceDir?: string,
+  ) {}
 
   private async runJson<T>(cliArgs: string[], timeoutMs = 120_000): Promise<CliEnvelope<T>> {
-    const { stdout } = await execFileAsync(this.executable, cliArgs, {
-      timeout: timeoutMs,
-      maxBuffer: 20 * 1024 * 1024,
-    });
-    const trimmed = stdout.trim();
+    const prefix = String(++this.sequence).padStart(2, '0') + '-' + cliArgs[0];
+    const record = async (suffix: string, data: string) => {
+      if (!this.evidenceDir) return;
+      await mkdir(this.evidenceDir, { recursive: true });
+      await writeFile(path.join(this.evidenceDir, prefix + suffix), data);
+    };
+    let trimmed: string;
+    try {
+      const { stdout } = await execFileAsync(this.executable, cliArgs, {
+        timeout: timeoutMs,
+        maxBuffer: 20 * 1024 * 1024,
+      });
+      trimmed = stdout.trim();
+    } catch (error) {
+      const failure = error as Error & { stdout?: string; stderr?: string; code?: string };
+      await record('.error.json', JSON.stringify({
+        code: failure.code, stdout: failure.stdout, stderr: failure.stderr,
+      }));
+      throw error;
+    }
+    await record('.json', trimmed);
     if (!trimmed) {
       return { ok: false, error: { code: 'EMPTY_STDOUT', message: 'lceda-pro returned empty output' } };
     }
@@ -73,7 +97,7 @@ export class RealLcedaCliRunner implements LcedaCliRunner {
   }
 
   openProject(projectPath?: string, headless = true): Promise<CliEnvelope<{ sessionId: string }>> {
-    const args = ['open', '--headless', headless ? 'true' : 'false'];
+    const args = headless ? ['open'] : ['open', '--no-headless'];
     if (projectPath) {
       args.push('--path', projectPath.replace(/\\/g, '/'));
     }
@@ -144,6 +168,17 @@ export class LcedaSessionManager {
     projectPath: string | undefined,
     fn: (sessionId: string) => Promise<T>,
   ): Promise<T> {
+    // A cold client has no bridge until open creates the first CLI window.
+    const initial = await this.runner.doctor();
+    if (!initial.ok || !initial.value ||
+        (initial.value.connected !== false && !initial.value.versionMatch)) {
+      throw new Error(initial.error?.message ?? 'lceda-pro preflight failed or incompatible version');
+    }
+    const before = await this.runner.listSessions();
+    if (!before.ok || !Array.isArray(before.value)) throw new Error('Cannot list sessions');
+    if (projectPath && before.value.some((s) => s.status !== 'closed' && s.path === projectPath)) {
+      throw new Error('Project already open. Refusing to overwrite an active session.');
+    }
     const opened = await this.runner.openProject(projectPath, true);
     if (!opened.ok || !opened.value?.sessionId) {
       throw new Error(
@@ -151,13 +186,28 @@ export class LcedaSessionManager {
       );
     }
     const { sessionId } = opened.value;
+    if (before.value.some((s) => s.sessionId === sessionId)) {
+      throw new Error('Refusing to modify or destroy a pre-existing session');
+    }
+    let failed = false;
     try {
       await this.assertHealthy();
       return await fn(sessionId);
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
-      await this.runner.closeSession(sessionId, true).catch(() => {
-        // Best-effort cleanup so original error is never masked
-      });
+      try {
+        const closed = await this.runner.closeSession(sessionId, true);
+        const after = await this.runner.listSessions();
+        if (!closed.ok || !after.ok || !Array.isArray(after.value) ||
+            after.value.some((s) => s.sessionId === sessionId && s.status !== 'closed')) {
+          throw new Error(`Session cleanup unconfirmed: ${sessionId}`);
+        }
+      } catch (error) {
+        if (!failed) throw error;
+        console.error('Session cleanup failed', sessionId, error);
+      }
     }
   }
 }

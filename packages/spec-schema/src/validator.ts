@@ -1,3 +1,4 @@
+import { mergeNetPorts } from './netlist-diff.js';
 import type { DesignSpec, Gate1Question } from './schema.js';
 
 export interface ValidateSpecOptions {
@@ -171,6 +172,22 @@ export function validateDesignSpec(
   }
 
   // 3. Pin conservation, conflict, and symbolic pin checks
+  const physical = (des: string, pin: string) => compMap.get(des)?.resolvedPins?.[pin]?.number ?? pin;
+  const owners = new Map<string, string>();
+  for (const net of mergeNetPorts(spec)) {
+    for (const ref of net.pins) {
+      const key = ref.designator + '.' + physical(ref.designator, ref.pin);
+      const owner = owners.get(key);
+      if (owner && owner !== net.name) {
+        generated.push({
+          id: 'NET_CONFLICT_' + key, category: 'PIN_CONFLICT', severity: 'blocker',
+          target: key, resolution: null,
+          message: `Pin ${key} belongs to independent nets ${owner} and ${net.name}`,
+        });
+      }
+      owners.set(key, net.name);
+    }
+  }
   const connectedPinsByComp = new Map<string, Set<string>>();
   const ncPinsByComp = new Map<string, Set<string>>();
   const portConnectedNets = new Set<string>();
@@ -192,7 +209,7 @@ export function validateDesignSpec(
         });
       }
 
-      if (ref.pinRefType === 'symbolic') {
+      if (ref.pinRefType === 'symbolic' && !compMap.get(ref.designator)?.resolvedPins?.[ref.pin]) {
         pushQuestion({
           id: `SYMBOLIC_PIN_${ref.designator}_${ref.pin}`,
           severity: options.requireResolvedPins ? 'blocker' : 'warning',
@@ -202,7 +219,7 @@ export function validateDesignSpec(
         });
       }
 
-      const key = `${ref.designator}.${ref.pin}`;
+      const key = `${ref.designator}.${physical(ref.designator, ref.pin)}`;
       uniqueNetPins.add(key);
 
       let set = connectedPinsByComp.get(ref.designator);
@@ -210,7 +227,7 @@ export function validateDesignSpec(
         set = new Set<string>();
         connectedPinsByComp.set(ref.designator, set);
       }
-      set.add(ref.pin);
+      set.add(physical(ref.designator, ref.pin));
     }
 
     // 4. Single-pin dangling net detection
@@ -236,9 +253,19 @@ export function validateDesignSpec(
       });
     }
 
+    const pin = physical(nc.designator, nc.pin);
+    const comp = compMap.get(nc.designator);
+    if (comp && /^[RCL]\d+$/i.test(comp.designator) && (comp.pinCount ?? 2) === 2 && !nc.reason?.trim()) {
+      generated.push({
+        id: `PASSIVE_NC_${nc.designator}_${pin}`, category: 'PIN_UNACCOUNTED', severity: 'blocker',
+        target: `${nc.designator}.${pin}`, resolution: null,
+        message: `Verify ${nc.designator}.${pin} against the schematic. Restore its net or document intentional NC in ncPins[].reason.`,
+      });
+    }
     const connected = connectedPinsByComp.get(nc.designator);
-    if (connected?.has(nc.pin)) {
-      pushQuestion({
+    if (connected?.has(pin)) {
+      generated.push({
+        resolution: null,
         id: `PIN_CONFLICT_${nc.designator}_${nc.pin}`,
         severity: 'blocker',
         category: 'PIN_CONFLICT',
@@ -252,22 +279,35 @@ export function validateDesignSpec(
       set = new Set<string>();
       ncPinsByComp.set(nc.designator, set);
     }
-    set.add(nc.pin);
+    if (set.has(pin)) {
+      generated.push({
+        id: `DUPLICATE_NC_${nc.designator}_${pin}`, category: 'PIN_CONFLICT', severity: 'blocker',
+        target: `${nc.designator}.${pin}`, resolution: null,
+        message: `Duplicate NC declaration for ${nc.designator}.${pin}`,
+      });
+    }
+    set.add(pin);
   }
 
-  // Pin count conservation for components declaring pinCount
+  // BOM-only drafts have no nets yet. Check standard two-terminal parts once wiring starts.
   for (const comp of spec.components) {
-    if (comp.pinCount !== undefined) {
+    const inferred = spec.nets.length && /^[RCL]\d+$/i.test(comp.designator) ? 2 : undefined;
+    const expected = comp.pinCount ?? inferred;
+    if (expected !== undefined) {
       const connCount = connectedPinsByComp.get(comp.designator)?.size ?? 0;
       const ncCount = ncPinsByComp.get(comp.designator)?.size ?? 0;
-      const accounted = connCount + ncCount;
-      if (accounted !== comp.pinCount) {
-        pushQuestion({
+      const accounted = new Set([
+        ...(connectedPinsByComp.get(comp.designator) ?? []),
+        ...(ncPinsByComp.get(comp.designator) ?? []),
+      ]).size;
+      if (accounted !== expected) {
+        generated.push({
+          resolution: null,
           id: `PIN_UNACCOUNTED_${comp.designator}`,
           severity: 'blocker',
           category: 'PIN_UNACCOUNTED',
           target: comp.designator,
-          message: `Component "${comp.designator}" expects ${comp.pinCount} pins, but accounted=${accounted} (connected=${connCount}, nc=${ncCount})`,
+          message: `Component "${comp.designator}" expects ${expected} pins, but accounted=${accounted} (connected=${connCount}, nc=${ncCount})`,
         });
       }
     }

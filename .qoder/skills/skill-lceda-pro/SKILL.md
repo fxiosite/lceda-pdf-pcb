@@ -164,3 +164,11 @@ lceda-pro doc format --search <keyword>                       # 查设计文件�
 - `scripts/invoke-check.sh`：执行 `lceda-pro invoke --code-file`，保存证据 JSON，校验顶层 `ok` 与 `value.ok`，失败非零退出。
 - 官方权威指南：https://prodocs.lceda.cn/storage/texts/api/guide/cli-for-ai.md
 - 本机权威查询：`lceda-pro --help`、`lceda-pro <cmd> --help`、`lceda-pro doc api`、`lceda-pro doc format`。
+
+## 实机补充：USB 电流表 V3（4.1.140）
+
+- `doctor` 显示 connected=false 时可用独立空白 `open` 启动本机客户端，随即复查版本。创建工程后轮询板、原理图、页和 PCB 是否已出现，避免重复建板。关闭后会话可能以 status=closed 留在列表。
+- `ATTRMATCHCODE` 先核对工程内 DEVICE 的 Manufacturer Part、Supplier Part 和原始 Name 表达式。若 BOM 值只是 Type-C、6V 等分类或额定值，保留器件库的名称关联。核对料号后才可恢复关联。检查同一 WIRE 内重复的 NET 属性，禁止跨导线批量删同名标签。
+- 以实际封装焊盘为准。对近放和去耦可提供未旋转的 targetOffsetMm；不能把原理图的引脚坐标当作 PCB 封装坐标。用 setState_PrimitiveLock 锁定指定接口，板框 create 第五参数是 primitiveLock，复开检查锁定状态。
+- 先复核间距矩阵、线宽、过孔、POWER 规则与网络绑定，再按实际坐标预布晶振、采样和差分线。已有预布线时不可 clearRouting。局部布线用 existingPrimitiveMode: 'keep'。普通引擎通过 RoutingNets 指定网络；极速引擎通过 engineConfig.skipNets 排除预布网络。勿把自动布线完成当作已布通。
+- 覆铜重建后检查槽孔、焊盘、线间距和飞线。单独核对实际线宽及孔径。导出 Protel2 列表含 DESIGNATOR 标记和引脚附加信息。归档前关闭独立会话，在副本上验证格式，解压复开后复验 ERC、网表、DRC。不可用 lenient 或修改规则掩盖错误。

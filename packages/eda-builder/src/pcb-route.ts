@@ -85,7 +85,7 @@ function insideBoard(
 }
 
 /**
- * Deterministic collision-free modular pre-placement planner:
+ * Deterministic modular pre-placement with estimated package bounds:
  * 1) Places & locks all `lockedPlacements`
  * 2) Places `edge`-hinted parts along free top/bottom edges
  * 3) Places `near`/`decoupling` parts radially around their target component
@@ -96,8 +96,10 @@ export function planModularPlacement(
   options: { edgeMarginMm?: number; partGapMm?: number; gridStepMm?: number } = {},
 ): ModularPlacementPlan {
   const edgeMarginMm = options.edgeMarginMm ?? 1.0;
-  const partGapMm = options.partGapMm ?? 0.6;
-  const gridStepMm = options.gridStepMm ?? 1.0;
+  // The library courtyard often exceeds the nominal body (notably 0603).
+  // Leave room for pads and still require the editor's actual clearance DRC.
+  const partGapMm = options.partGapMm ?? 0.85;
+  const gridStepMm = options.gridStepMm ?? 0.5;
 
   const setup = buildPcbSetupPlan(spec);
   const { widthMm: boardW, heightMm: boardH } = setup.outline;
@@ -139,11 +141,25 @@ export function planModularPlacement(
   // Build hint maps
   const edgeDesignators = new Set<string>();
   const nearTarget = new Map<string, string>();
+  const padOffsets = new Map<string, { x: number; y: number }>();
+  function targetPoint(des: string, target: PlacedFootprint) {
+    const offset = padOffsets.get(des);
+    if (!offset) return [target.xMm, target.yMm] as const;
+    const angle = target.rotationDeg * Math.PI / 180;
+    return [
+      target.xMm + offset.x * Math.cos(angle) - offset.y * Math.sin(angle),
+      target.yMm + offset.x * Math.sin(angle) + offset.y * Math.cos(angle),
+    ] as const;
+  }
   for (const hint of spec.pcbConstraints?.placementHints ?? []) {
     if (hint.rule === 'edge') {
       for (const d of hint.designators) edgeDesignators.add(d);
     } else if ((hint.rule === 'near' || hint.rule === 'decoupling') && hint.target) {
-      for (const d of hint.designators) nearTarget.set(d, hint.target);
+      for (const d of hint.designators) {
+        nearTarget.set(d, hint.target);
+        if (hint.targetOffsetMm) padOffsets.set(d, hint.targetOffsetMm);
+        else padOffsets.delete(d);
+      }
     }
   }
 
@@ -228,11 +244,21 @@ export function planModularPlacement(
     return sb.widthMm * sb.heightMm - sa.widthMm * sa.heightMm;
   });
 
+  // Reserve nearby space for crystals/decoupling before unrelated passives fill it.
+  const placeDependents = (anchor: PlacedFootprint) => {
+    for (const comp of largeFirst) {
+      if (!placedSet.has(comp.designator) && nearTarget.get(comp.designator) === anchor.designator) {
+        placeOnGridNear(comp, ...targetPoint(comp.designator, anchor), 'near');
+      }
+    }
+  };
+  for (const anchor of [...placements]) placeDependents(anchor);
+
   // First pass: non-dependent large components
   for (const comp of largeFirst) {
     if (placedSet.has(comp.designator) || nearTarget.has(comp.designator)) continue;
-    if (!placeOnGridNear(comp, boardW / 2, boardH / 2, 'interior')) {
-      unplaced.push(comp.designator);
+    if (placeOnGridNear(comp, boardW / 2, boardH / 2, 'interior')) {
+      placeDependents(placements[placements.length - 1]);
     }
   }
 
@@ -241,8 +267,9 @@ export function planModularPlacement(
     if (placedSet.has(comp.designator)) continue;
     const targetDes = nearTarget.get(comp.designator);
     const targetPos = targetDes ? placements.find((p) => p.designator === targetDes) : undefined;
-    const ax = targetPos?.xMm ?? boardW / 2;
-    const ay = targetPos?.yMm ?? boardH / 2;
+    const [ax, ay] = targetPos
+      ? targetPoint(comp.designator, targetPos)
+      : [boardW / 2, boardH / 2];
     if (!placeOnGridNear(comp, ax, ay, targetPos ? 'near' : 'interior')) {
       unplaced.push(comp.designator);
     }
@@ -256,7 +283,7 @@ export function planModularPlacement(
     }
   }
 
-  return { setup, placements, unplaced, collisionCount };
+  return { setup, placements, unplaced: [...new Set(unplaced)].filter((d) => !placedSet.has(d)), collisionCount };
 }
 
 /**

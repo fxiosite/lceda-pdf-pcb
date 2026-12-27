@@ -136,3 +136,17 @@ describe('Phase M4: PCB setup, modular pre-placement, DRC, and Gate 2 handoff', 
     expect(md).toContain('开尔文');
   });
 });
+
+it('places decouplers toward the measured PCB pads after target rotation', () => {
+  const spec = makeAmmeterPcbSpec();
+  spec.pcbConstraints!.lockedPlacements.push({
+    designator: 'U2', xMm: 30, yMm: 10, rotationDeg: 90, layer: 'Top', locked: true,
+  });
+  spec.pcbConstraints!.placementHints = ['C3', 'C4'].map((d, i) => ({
+    designators: [d], target: 'U2', rule: 'decoupling', targetOffsetMm: { x: i ? 4 : -4, y: 0 },
+  }));
+  const plan = planModularPlacement(spec);
+  const y = (d: string) => plan.placements.find((p) => p.designator === d)!.yMm;
+  expect(y('C3')).toBeLessThan(6);
+  expect(y('C4')).toBeGreaterThan(14);
+});

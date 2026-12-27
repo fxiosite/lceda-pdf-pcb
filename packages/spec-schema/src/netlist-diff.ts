@@ -1,4 +1,4 @@
-import type { DesignSpec } from './schema.js';
+import type { DesignSpec, NetSpec } from './schema.js';
 
 export interface ActualNet {
   name: string;
@@ -70,7 +70,7 @@ interface CanonicalNet {
   signature: string;
 }
 
-function buildExpectedMergedNets(spec: DesignSpec): CanonicalNet[] {
+function netGroups(spec: DesignSpec): DisjointSet {
   const dsu = new DisjointSet();
   for (const net of spec.nets) {
     dsu.find(net.name);
@@ -79,6 +79,30 @@ function buildExpectedMergedNets(spec: DesignSpec): CanonicalNet[] {
     dsu.union(port.fromNet, port.toNet);
   }
 
+  return dsu;
+}
+
+export function mergeNetPorts(spec: DesignSpec): NetSpec[] {
+  const dsu = netGroups(spec);
+  const groups = new Map<string, NetSpec>();
+  for (const net of spec.nets) {
+    const root = dsu.find(net.name);
+    const group = groups.get(root);
+    if (!group) {
+      groups.set(root, { ...net, pins: [...net.pins] });
+      continue;
+    }
+    if (group.unnamed && !net.unnamed || net.isGround || net.isPower) group.name = net.name;
+    group.unnamed &&= net.unnamed;
+    group.isPower ||= net.isPower;
+    group.isGround ||= net.isGround;
+    group.pins.push(...net.pins);
+  }
+  return [...groups.values()];
+}
+
+function buildExpectedMergedNets(spec: DesignSpec): CanonicalNet[] {
+  const dsu = netGroups(spec);
   const compMap = new Map(spec.components.map((c) => [c.designator, c]));
 
   const groups = new Map<string, { names: Set<string>; pins: Set<string> }>();

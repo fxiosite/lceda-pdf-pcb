@@ -173,3 +173,42 @@ describe('validateDesignSpec (Gate 1)', () => {
     expect(report.blockers).toHaveLength(0);
   });
 });
+
+describe('two-terminal pin coverage', () => {
+  function withCapacitor() {
+    const spec = makeBaseSpec();
+    spec.components.push({
+      designator: 'C1', type: '电容', value: '1uF', footprint: 'C0603',
+      lcsc: 'C15849', probeStatus: 'pending',
+    });
+    spec.bom.push({ ...spec.bom[0], item: 3, type: '电容', designators: ['C1'],
+      qty: 1, footprint: 'C0603', value: '1uF', lcsc: 'C15849' });
+    spec.nets.find((n) => n.name === 'GND')!.pins.push({ designator: 'C1', pin: '2', pinRefType: 'numeric' });
+    return spec;
+  }
+
+  it('blocks an omitted capacitor terminal even without a BOM pin count', () => {
+    const spec = withCapacitor();
+    expect(validateDesignSpec(spec).blockers.map((q) => q.id)).toEqual(['PIN_UNACCOUNTED_C1']);
+    spec.nets[0].pins.push({ designator: 'C1', pin: '1', pinRefType: 'numeric' });
+    expect(validateDesignSpec(spec).canProceedToBuild).toBe(true);
+  });
+
+  it('requires a reason on an intentional passive NC even after a stale approval', () => {
+    const spec = withCapacitor();
+    spec.ncPins.push({ designator: 'C1', pin: '1', reason: ' ' });
+    const report = validateDesignSpec(spec);
+    expect(report.blockers.map((q) => q.target)).toEqual(['C1.1']);
+    spec.humanReview.gate1OpenQuestions.push({ ...report.blockers[0], resolution: 'OK' });
+    expect(validateDesignSpec(spec).canProceedToBuild).toBe(false);
+    spec.ncPins[1].reason = 'Unpopulated option, intentionally open in source schematic';
+    expect(validateDesignSpec(spec).canProceedToBuild).toBe(true);
+  });
+
+  it('rejects duplicate NC aliases resolving to one physical pin', () => {
+    const spec = makeBaseSpec();
+    spec.components[2].resolvedPins = { UNUSED: { number: '4' } };
+    spec.ncPins.push({ designator: 'U1', pin: 'UNUSED' });
+    expect(validateDesignSpec(spec).blockers.map((q) => q.id)).toEqual(['DUPLICATE_NC_U1_4']);
+  });
+});

@@ -26,52 +26,37 @@ if (!project) {
     'eprj3',
   );
   if (!projUuid) throw new Error('dmt_Project.createProject returned undefined');
-  await new Promise((r) => eda.sys_Timer.setTimeoutTimer('wait-proj-' + Math.random(), 1500, r));
+  await eda.dmt_Project.waitForReady();
   const opened = await eda.dmt_Project.openProject(projUuid);
   if (!opened) throw new Error('dmt_Project.openProject failed for ' + projUuid);
   await eda.dmt_Project.waitForReady();
   project = await eda.dmt_Project.getCurrentProjectInfo();
 }
 
-// Ensure unique Board / Schematic / PCB
-let boards = await eda.dmt_Board.getAllBoardsInfo();
-if (!boards || boards.length === 0) {
-  await eda.dmt_Board.createBoard();
-  await eda.dmt_Project.waitForReady();
-  await new Promise((r) => eda.sys_Timer.setTimeoutTimer('wait-board-' + Math.random(), 1000, r));
+// The editor creates the default Board asynchronously, even after waitForReady.
+// Never create a second board or prune an existing project to make it fit.
+let boards, pcbs, schematics, pages;
+for (let attempt = 0; attempt < 40; attempt++) {
   boards = await eda.dmt_Board.getAllBoardsInfo();
+  pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+  schematics = await eda.dmt_Schematic.getAllSchematicsInfo();
+  pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+  if (boards?.length && pcbs?.length && schematics?.length && pages?.length) break;
+  await new Promise((resolve) => eda.sys_Timer.setTimeoutTimer('board-ready-' + Math.random(), 250, resolve));
 }
-if (boards.length > 1) {
-  for (let i = 1; i < boards.length; i++) await eda.dmt_Board.deleteBoard(boards[i].name);
+if (boards?.length !== 1 || schematics?.length !== 1 || pages?.length !== 1 || pcbs?.length !== 1) {
+  throw new Error('Build requires a single board, schematic, page and PCB');
 }
-const allSchs = await eda.dmt_Schematic.getAllSchematicsInfo();
-if (allSchs && allSchs.length > 1) {
-  for (let i = 1; i < allSchs.length; i++) await eda.dmt_Schematic.deleteSchematic(allSchs[i].uuid);
-}
-const allPcbs = await eda.dmt_Pcb.getAllPcbsInfo();
-if (allPcbs && allPcbs.length > 1) {
-  for (let i = 1; i < allPcbs.length; i++) await eda.dmt_Pcb.deletePcb(allPcbs[i].uuid);
-}
-await eda.dmt_Project.waitForReady();
-
-const schematics = await eda.dmt_Schematic.getAllSchematicsInfo();
-const pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
-if (!schematics?.length || !pages?.length) throw new Error('No schematic page found');
 const sch = schematics[0];
 const page = pages[0];
 
 const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
-await eda.dmt_EditorControl.waitForDocumentReady(tabId);
-
-// Clear existing primitives
-const oldComps = await eda.sch_PrimitiveComponent.getAll();
-if (oldComps?.length) await eda.sch_PrimitiveComponent.delete(oldComps.map((c) => c.getState_PrimitiveId()));
-const oldWires = await eda.sch_PrimitiveWire.getAll();
-if (oldWires?.length) await eda.sch_PrimitiveWire.delete(oldWires.map((w) => w.getState_PrimitiveId()));
-const oldRects = await eda.sch_PrimitiveRectangle.getAll();
-if (oldRects?.length) await eda.sch_PrimitiveRectangle.delete(oldRects.map((r) => r.getState_PrimitiveId()));
-const oldTexts = await eda.sch_PrimitiveText.getAll();
-if (oldTexts?.length) await eda.sch_PrimitiveText.delete(oldTexts.map((t) => t.getState_PrimitiveId()));
+if (!tabId || !(await eda.dmt_EditorControl.waitForDocumentReady(tabId))) throw new Error('Page not ready');
+const identity = { projectId: project.uuid, schematicName: sch.name, pageName: page.name };
+async function waitForCanvas() {
+  const result = await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+  if (!result?.ok) throw new Error('Schematic not consistent: ' + JSON.stringify(result));
+}
 
 // Fetch all unique LCSC devices with per-ID fallback
 const lcscIds = Array.from(
@@ -91,8 +76,20 @@ for (const id of lcscIds) {
   if (devByLcsc[id]) continue;
   const oneRaw = await eda.lib_Device.getByLcscIds([id]);
   const oneList = Array.isArray(oneRaw) ? oneRaw : oneRaw ? Object.values(oneRaw).flat() : [];
-  if (oneList[0]) devByLcsc[id] = oneList[0];
+  const exact = oneList.find((device) => extractLcsc(device) === id);
+  if (!exact) throw new Error('No exact device match: ' + id);
+  devByLcsc[id] = exact;
 }
+
+// Clear existing primitives
+const oldComps = await eda.sch_PrimitiveComponent.getAll();
+if (oldComps?.length) await eda.sch_PrimitiveComponent.delete(oldComps.map((c) => c.getState_PrimitiveId()));
+const oldWires = await eda.sch_PrimitiveWire.getAll();
+if (oldWires?.length) await eda.sch_PrimitiveWire.delete(oldWires.map((w) => w.getState_PrimitiveId()));
+const oldRects = await eda.sch_PrimitiveRectangle.getAll();
+if (oldRects?.length) await eda.sch_PrimitiveRectangle.delete(oldRects.map((r) => r.getState_PrimitiveId()));
+const oldTexts = await eda.sch_PrimitiveText.getAll();
+if (oldTexts?.length) await eda.sch_PrimitiveText.delete(oldTexts.map((t) => t.getState_PrimitiveId()));
 
 // Build anchor lookup from PDF-guided layout mapper
 const anchorByDes = {};
@@ -101,7 +98,8 @@ for (const a of anchorsArg) {
 }
 
 // Place all components using PDF-guided coordinates
-const placed = {};
+const placed = Object.create(null);
+let batchCount = 0;
 const placedMissingLcsc = [];
 let fallbackIdx = 0;
 
@@ -128,21 +126,28 @@ for (const c of spec.components) {
 
   const ac = comp.toAsync();
   ac.setState_Designator(c.designator);
-  if (c.value) ac.setState_Name(String(c.value));
+  // Preserve the library's linked Name (e.g. manufacturer part) for connectors and fuses.
+  if (c.value && /^[RCL]\d+$/i.test(c.designator)) ac.setState_Name(String(c.value));
   await ac.done();
 
-  const pins = await comp.getAllPins();
-  const pinMap = {};
+  if (++batchCount % 25 === 0) await waitForCanvas();
+  const geometry = await eda.sch_SourcePin.getGeometry({ ...identity, primitiveId: comp.getState_PrimitiveId() });
+  if (!geometry?.ok || !geometry.value?.length) throw new Error('Missing pin geometry: ' + c.designator);
+  const pins = geometry.value;
+  const pinMap = Object.create(null);
   const pinList = [];
   for (const p of pins || []) {
     const info = {
-      id: p.getState_PrimitiveId(),
-      number: String(p.getState_PinNumber()),
-      x: Math.round(p.getState_X()),
-      y: Math.round(p.getState_Y()),
-      rot: Math.round(p.getState_Rotation() || 0),
-      name: String(p.getState_PinName() || ''),
+      id: p.pinId ?? p.id,
+      number: String(p.pinNumber ?? p.number ?? ''),
+      x: p.x,
+      y: p.y,
+      side: p.side,
+      name: String(p.pinName ?? p.name ?? ''),
     };
+    if (!info.number || !Number.isFinite(info.x) || !Number.isFinite(info.y) || pinMap[info.number]) {
+      throw new Error('Invalid or ambiguous pin geometry: ' + c.designator + '.' + info.number);
+    }
     pinMap[info.number] = info;
     pinList.push(info);
   }
@@ -162,6 +167,7 @@ for (const c of spec.components) {
     minPinY,
     maxPinY,
     pins: pinMap,
+    resolved: c.resolvedPins,
     sortedPins: sortedByY,
     extraPts: [],
     isDenseIc: pinList.length >= 10,
@@ -189,30 +195,23 @@ const TYPE_C_14P_MAP = {
 function resolvePin(compInfo, pinKey) {
   if (!compInfo) return null;
   const key = String(pinKey);
+  const mapped = compInfo.resolved?.[key]?.number;
+  if (mapped) return compInfo.pins[mapped] ?? null;
   if (compInfo.pins[key]) return compInfo.pins[key];
-
-  // Try Type-C alphanumeric pin number / name aliases
-  const aliases = TYPE_C_14P_MAP[key];
-  if (aliases) {
-    for (const alias of aliases) {
-      if (compInfo.pins[alias]) return compInfo.pins[alias];
-      const byAliasName = compInfo.sortedPins.find((p) => p.name.toUpperCase() === alias.toUpperCase());
-      if (byAliasName) return byAliasName;
-    }
-  }
-
-  const upper = key.toUpperCase();
-  const byName = compInfo.sortedPins.find((p) => p.name.toUpperCase() === upper);
-  if (byName) return byName;
-
-  const ord = Number.parseInt(key, 10);
-  if (Number.isFinite(ord) && ord >= 1 && ord <= compInfo.sortedPins.length) {
-    return compInfo.sortedPins[ord - 1];
+  const matches = compInfo.sortedPins.filter((p) => p.name.toUpperCase() === key.toUpperCase());
+  if (matches.length) return matches.length === 1 ? matches[0] : null;
+  // Only apply connector aliases to a matching Type-C pin layout.
+  if (compInfo.pins.A5 && compInfo.pins.B5 && compInfo.pins.A6 && compInfo.pins.B6) {
+    const candidates = (TYPE_C_14P_MAP[key] ?? []).map((alias) => compInfo.pins[alias]).filter(Boolean);
+    if (candidates.length === 1) return candidates[0];
   }
   return null;
 }
 
 function getOutwardDir(pinInfo, compInfo) {
+  const side = String(pinInfo.side).toLowerCase();
+  const directions = { left: [-1, 0], right: [1, 0], top: [0, 1], bottom: [0, -1] };
+  if (directions[side]) return { dx: directions[side][0], dy: directions[side][1] };
   // For multi-pin ICs / connectors (4+ pins), strictly exit horizontally from left/right columns
   // so corner pins (like U2.48 VDD_3 or USB1.1 GND) NEVER shoot vertically across adjacent pins!
   if (compInfo.sortedPins.length >= 4 && compInfo.maxPinX > compInfo.minPinX) {
@@ -232,7 +231,8 @@ function getOutwardDir(pinInfo, compInfo) {
 
 async function drawSeg(x1, y1, x2, y2, netName) {
   if (x1 === x2 && y1 === y2) return;
-  await eda.sch_PrimitiveWire.create([x1, y1, x2, y2], netName);
+  if (x1 !== x2 && y1 !== y2) throw new Error('Diagonal wire');
+  if (!(await eda.sch_PrimitiveWire.create([x1, y1, x2, y2], netName))) throw new Error('Wire creation failed');
 }
 
 async function attachNetFlag(flagType, netName, x, y, dir) {
@@ -250,7 +250,9 @@ async function attachNetFlag(flagType, netName, x, y, dir) {
     else rot = 0;
   }
   const f = await eda.sch_PrimitiveComponent.createNetFlag(flagType, netName, x, y, rot, false);
-  const fPins = f ? await f.getAllPins() : [];
+  if (!f) throw new Error('Failed to create net flag: ' + netName);
+  const fPins = await f.getAllPins();
+  if (!fPins?.length) throw new Error('Missing flag pin: ' + netName);
   if (fPins && fPins.length > 0) {
     const px = Math.round(fPins[0].getState_X());
     const py = Math.round(fPins[0].getState_Y());
@@ -294,6 +296,9 @@ let netFlagCount = 0;
 let directWiredClusters = 0;
 let globalChannel = 0;
 const missingPins = [];
+const pinNumbers = Object.create(null);
+const owners = new Map();
+const resolvedNets = [];
 
 for (const net of spec.nets || []) {
   const netName = String(net.name);
@@ -305,6 +310,13 @@ for (const net of spec.nets || []) {
       missingPins.push(`${ref.designator}.${ref.pin} (${netName})`);
       continue;
     }
+    const physical = ref.designator + '.' + pinInfo.number;
+    pinNumbers[ref.designator + '.' + ref.pin] = pinInfo.number;
+    if (owners.has(physical)) {
+      if (owners.get(physical) !== netName) throw new Error('Conflicting pin: ' + physical);
+      continue;
+    }
+    owners.set(physical, netName);
     pts.push({
       designator: ref.designator,
       x: pinInfo.x,
@@ -315,6 +327,36 @@ for (const net of spec.nets || []) {
       dir: getOutwardDir(pinInfo, compInfo),
     });
   }
+  resolvedNets.push({ net, netName, pts });
+}
+
+// Compare actual library pins against explicit declarations before drawing any wire.
+// An unused physical pin is never evidence that the designer intended an NC.
+const ncFailed = [];
+const ncTargets = new Map();
+for (const nc of spec.ncPins || []) {
+  const comp = placed[nc.designator];
+  const pin = resolvePin(comp, nc.pin);
+  const key = nc.designator + '.' + pin?.number;
+  if (!pin?.id || owners.has(key) || ncTargets.has(key) ||
+      (comp.sortedPins.length === 2 && /^[RCL]\d+$/i.test(nc.designator) && !nc.reason?.trim())) {
+    ncFailed.push(nc.designator + '.' + nc.pin);
+    continue;
+  }
+  ncTargets.set(key, { primitiveId: comp.primitiveId, pinId: pin.id });
+}
+const unassignedPins = [];
+for (const [designator, comp] of Object.entries(placed)) {
+  for (const pin of comp.sortedPins) {
+    const key = designator + '.' + pin.number;
+    if (!owners.has(key) && !ncTargets.has(key)) unassignedPins.push(key);
+  }
+}
+if (placedMissingLcsc.length || missingPins.length || ncFailed.length || unassignedPins.length) {
+  return { ok: false, placedMissingLcsc, missingPins, ncFailed, unassignedPins };
+}
+
+for (const { net, netName, pts } of resolvedNets) {
   rawPinConnections += pts.length;
   if (pts.length === 0) continue;
 
@@ -335,10 +377,14 @@ for (const net of spec.nets || []) {
         const hx = host.x + host.dir.dx * stubLen;
         const hy = host.y + host.dir.dy * stubLen;
         // Connect guest cleanly into host's stub (L-route) + single outward flag
-        await drawSeg(host.x, host.y, hx, hy, undefined);
-        const cornerX = Math.round((host.x + hx) / 2);
-        await drawSeg(guest.x, guest.y, guest.x, hy, undefined);
-        await drawSeg(guest.x, hy, cornerX, hy, undefined);
+        const tx = (host.x + hx) / 2;
+        const ty = (host.y + hy) / 2;
+        await drawSeg(host.x, host.y, tx, ty);
+        await drawSeg(tx, ty, hx, hy);
+        const cx = host.dir.dx ? tx : guest.x;
+        const cy = host.dir.dx ? guest.y : ty;
+        await drawSeg(guest.x, guest.y, cx, cy);
+        await drawSeg(cx, cy, tx, ty);
         await attachNetFlag(flagType, netName, hx, hy, host.dir);
         placed[host.designator]?.extraPts.push({ x: hx + host.dir.dx * 25, y: hy + host.dir.dy * 25 });
         netFlagCount++;
@@ -392,7 +438,10 @@ for (const net of spec.nets || []) {
       await drawSeg(p.x, p.y, p.x, trunkY, undefined);
     }
     if (minX !== maxX) {
-      await drawSeg(minX, trunkY, maxX, trunkY, label);
+      const xs = [...new Set(sorted.map((p) => p.x))];
+      for (let i = 1; i < xs.length; i++) {
+        await drawSeg(xs[i - 1], trunkY, xs[i], trunkY, i === 1 ? label : undefined);
+      }
     } else {
       await drawSeg(minX, trunkY, minX + 20, trunkY, label);
     }
@@ -496,38 +545,28 @@ for (const r of blockRects) {
   blockFrameCount++;
 }
 
-await eda.sch_Document.save();
-await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 20000 }).catch(() => null);
+if ((await eda.sch_Document.save()) === false) throw new Error('Schematic save failed');
+await waitForCanvas();
 
 // Mark explicit NC pins via Source API
-const identity = { projectId: project.uuid, schematicName: sch.name, pageName: page.name };
 let ncApplied = 0;
-const ncFailed = [];
-for (const nc of spec.ncPins || []) {
-  const compInfo = placed[nc.designator];
-  const pinInfo = resolvePin(compInfo, nc.pin);
-  if (!compInfo || !pinInfo) {
-    ncFailed.push(`${nc.designator}.${nc.pin}`);
-    continue;
-  }
-  const res = await eda.sch_SourcePin.setNoConnect({
-    ...identity,
-    primitiveId: compInfo.primitiveId,
-    pinId: pinInfo.id,
-    noConnect: true,
-  });
-  if (res?.ok) {
-    ncApplied++;
-  } else {
-    ncFailed.push(`${nc.designator}.${nc.pin}`);
-  }
+for (const [key, target] of ncTargets) {
+  const res = await eda.sch_SourcePin.setNoConnect({ ...identity, ...target, noConnect: true });
+  if (res?.ok) ncApplied++;
+  else ncFailed.push(key);
 }
 
-await eda.sch_SourceDocument.waitForPersistReady({ projectId: project.uuid, timeoutMs: 20000 }).catch(() => null);
-await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 20000 }).catch(() => null);
+if ((await eda.sch_Document.save()) === false) throw new Error('Schematic save failed');
+let persisted = await eda.sch_SourceDocument.waitForPersistReady({ projectId: project.uuid, timeoutMs: 30000 });
+if (persisted?.error?.code === 'PERSIST_TIMEOUT') {
+  persisted = await eda.sch_SourceDocument.waitForPersistReady({ projectId: project.uuid, timeoutMs: 60000 });
+}
+if (!persisted?.ok && !persisted?.notApplicable) throw new Error('Persistence failed: ' + JSON.stringify(persisted));
+await waitForCanvas();
 
 const ercRaw = await eda.sch_Drc.check(true, false, true);
-const netlistRaw = await eda.sch_Netlist.getNetlist();
+const ercPassed = await eda.sch_Drc.check(true, false, false);
+const netlistRaw = await eda.sch_Netlist.getNetlist('Protel2');
 
 const reductionPercent =
   rawPinConnections === 0
@@ -535,7 +574,9 @@ const reductionPercent =
     : Math.round(((rawPinConnections - mergedLabelCount) / rawPinConnections) * 1000) / 10;
 
 return {
-  ok: true,
+  ok: !placedMissingLcsc.length && !missingPins.length && !ncFailed.length && ercPassed === true,
+  ercPassed,
+  pinNumbers,
   project: {
     uuid: project.uuid,
     friendlyName: project.friendlyName,

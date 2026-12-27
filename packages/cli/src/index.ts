@@ -242,6 +242,7 @@ async function runBuild(
     autoRoute,
     generateEprj3,
     archiveDir,
+    evidenceDir: path.join(outDir, 'evidence', String(Date.now())),
     openGui,
     pdfLocationsPath,
   });

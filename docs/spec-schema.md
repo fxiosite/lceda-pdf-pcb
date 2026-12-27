@@ -93,3 +93,13 @@
 3. **无未解 Blocker**：`gate1OpenQuestions` 中 `severity === "blocker"` 的条目全部具备有效 `resolution`。
 4. **单脚网络检测**：非 `ncPins` 且仅连接 1 个引脚的网络必须显式标注原因或报错。
 5. **跨页/跨块网络命名一致性**：编辑距离为 1 的相似网络名（排除差分对 `_P/_N`、`+/-` 与编号序列）自动告警。
+
+### PCB 焊盘附近放置
+
+对 `pcbConstraints.placementHints` 中的 `near` 和 `decoupling`，可选填 `targetOffsetMm`。其 x、y 为目标器件未旋转时，目标焊盘相对封装锚点的毫米偏移。规划器按目标器件的角度旋转偏移，再搜索可放置位置。未填写时仍按器件锚点搜索。下面的偏移只适用于本次实测的顶层 LQFP-48 封装。
+
+```json
+{"rule":"decoupling","designators":["C3"],"target":"U2","targetOffsetMm":{"x":1.25,"y":-4.25}}
+```
+
+这是布局建议。实际焊盘距离、回流通路、屏蔽与过孔仍需按生成的 PCB 复核。

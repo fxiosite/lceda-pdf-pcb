@@ -13,6 +13,7 @@ ref-doc/
 # Local working / runtime outputs
 work/
 out/
+output/
 tmp/
 *.epro2
 *.eprj3

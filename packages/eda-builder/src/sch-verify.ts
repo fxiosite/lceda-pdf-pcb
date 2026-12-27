@@ -72,3 +72,36 @@ export function evaluateTripleGate(input: TripleGateInput): TripleGateReport {
     },
   };
 }
+
+/** Protel2 uses bracketed component records and parenthesized net records. */
+export function parseProtel2(text: string): ActualNetlist {
+  const lines = text.trim().split(/\r?\n/).map((line) => line.trim());
+  if (lines[0] === 'PROTEL NETLIST 2.0') lines.shift();
+  const components: string[] = [];
+  const nets: ActualNetlist['nets'] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const start = lines[i];
+    if (!start) continue;
+    if (start !== '[' && start !== '(') throw new Error('Invalid Protel2 record: ' + start);
+    const end = lines.indexOf(start === '[' ? ']' : ')', i + 1);
+    if (end < 0 || !lines[i + 1] || end <= i + 1) throw new Error('Incomplete Protel2 record');
+    const name = lines[i + 1];
+    if (start === '[') {
+      const designator = name === 'DESIGNATOR' ? lines[i + 2] : name;
+      if (!designator || designator === ']') throw new Error('Missing Protel2 designator');
+      components.push(designator);
+    } else {
+      const pins = lines.slice(i + 2, end).filter(Boolean).map((line) => {
+        // JLCEDA appends the device description and electrical type.
+        const token = line.split(/\s+/, 1)[0];
+        const separator = token.lastIndexOf('-');
+        if (separator <= 0 || separator === token.length - 1) throw new Error('Invalid pin: ' + line);
+        return token.slice(0, separator) + '.' + token.slice(separator + 1);
+      });
+      nets.push({ name, pins });
+    }
+    i = end;
+  }
+  if (!components.length) throw new Error('Empty Protel2 component list');
+  return { components, nets };
+}

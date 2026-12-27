@@ -1,8 +1,9 @@
-import { cp, mkdir, readFile, stat } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateDesignSpec, type DesignSpec } from '@pdf2eda/spec-schema';
+import { parseProtel2 } from './sch-verify.js';
+import { diffNetlists, mergeNetPorts, validateDesignSpec, type DesignSpec } from '@pdf2eda/spec-schema';
 import { evaluateLibGate, type FetchedLcscDevice, type LibGateReport } from './lib-gate.js';
 import { buildGate2HandoffChecklist, renderGate2HandoffMarkdown } from './handoff.js';
 import {
@@ -17,6 +18,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTS_DIR = path.resolve(__dirname, '../scripts');
 
 export interface E2EBuildOptions {
+  evidenceDir?: string;
   projectPath?: string;
   runner?: LcedaCliRunner;
   executable?: string;
@@ -42,10 +44,13 @@ export interface SchBuildRawResult {
   reductionPercent?: number;
   directWiredClusters?: number;
   missingPins: string[];
+  unassignedPins?: string[];
   ncApplied: number;
   ncFailed: string[];
   ercRaw?: unknown;
-  netlistRaw?: unknown;
+  netlistRaw?: string;
+  ercPassed?: boolean;
+  pinNumbers?: Record<string, string>;
 }
 
 export interface PcbBuildRawResult {
@@ -89,7 +94,8 @@ async function resolveGeneratedProjectDir(
   explicitPath?: string,
 ): Promise<string | undefined> {
   if (schBuild?.project?.path && (await pathExists(schBuild.project.path))) {
-    return schBuild.project.path;
+    const location = schBuild.project.path;
+    return (await stat(location)).isDirectory() ? location : path.dirname(location);
   }
   if (schBuild?.project?.friendlyName) {
     const defaultDir = path.join(
@@ -126,10 +132,33 @@ export async function runE2EBuild(
     );
   }
 
-  const runner = options.runner ?? new RealLcedaCliRunner(options.executable);
+  const runner = options.runner ?? new RealLcedaCliRunner(options.executable, options.evidenceDir);
   const sessionMgr = new LcedaSessionManager(runner);
   const placementPlan = planModularPlacement(spec);
   const generateEprj3 = options.generateEprj3 ?? true;
+
+  if (generateEprj3 && (!spec.components.length || !spec.nets.length ||
+      placementPlan.unplaced.length || placementPlan.collisionCount)) {
+    throw new Error('Build requires components, nets and a complete collision-free placement plan');
+  }
+  const evidence = async (name: string, data: unknown) => {
+    if (!options.evidenceDir) return;
+    await mkdir(options.evidenceDir, { recursive: true });
+    await writeFile(path.join(options.evidenceDir, name + '.json'), JSON.stringify(data, null, 2));
+  };
+
+  const validateSource = async (directory: string, extension: '.esch2' | '.epcb2') => {
+    const files = (await readdir(directory, { recursive: true })).filter((f) => f.endsWith(extension));
+    if (files.length !== 1) throw new Error(`Expected one ${extension} file, found ${files.length}`);
+    const file = path.join(directory, files[0]);
+    const info = await stat(file);
+    if (!info.isFile() || !info.size) throw new Error('Invalid project artifact: ' + file);
+    const result = await runner.formatValidate(file);
+    if (options.runner) await evidence('format' + extension, result);
+    if (!result.ok || result.value?.ok !== true || result.value.summary?.errors) {
+      throw new Error(`Invalid ${file}: ${JSON.stringify(result.error ?? result.value?.problems)}`);
+    }
+  };
 
   const uniqueLcscIds = Array.from(
     new Set(spec.components.map((c) => c.lcsc).filter((id): id is string => Boolean(id))),
@@ -147,6 +176,7 @@ export async function runE2EBuild(
       { lcscIds: uniqueLcscIds },
       120_000,
     );
+    if (options.runner) await evidence('library', libRes);
     if (!libRes.ok || !libRes.value?.ok) {
       throw new Error(`run-lib-gate.mjs failed: ${libRes.error?.message ?? 'unknown error'}`);
     }
@@ -169,13 +199,34 @@ export async function runE2EBuild(
       const schRes = await runner.invoke<SchBuildRawResult>(
         sessionId,
         schScript,
-        { spec, anchors },
-        180_000,
+        { spec: { ...spec, nets: mergeNetPorts(spec), netPorts: [] }, anchors },
+        Math.max(240_000, spec.components.length * 6_000 + 120_000),
       );
-      if (!schRes.ok || !schRes.value?.ok) {
-        throw new Error(`run-sch-build.mjs failed: ${schRes.error?.message ?? 'unknown error'}`);
-      }
+      if (options.runner) await evidence('schematic', schRes);
       schBuild = schRes.value;
+      if (!schRes.ok || !schBuild?.ok || !schBuild.ercPassed || !schBuild.netlistRaw ||
+          schBuild.placedCount !== spec.components.length || schBuild.placedMissingLcsc.length ||
+          schBuild.missingPins.length || schBuild.unassignedPins?.length || schBuild.ncFailed.length || schBuild.ncApplied !== spec.ncPins.length) {
+        throw new Error('Schematic verification failed: ' + (schRes.error?.message ??
+          JSON.stringify({ missing: schBuild?.missingPins, unassigned: schBuild?.unassignedPins, nc: schBuild?.ncFailed,
+            components: schBuild?.placedMissingLcsc, erc: schBuild?.ercRaw })));
+      }
+      const projectDir = await resolveGeneratedProjectDir(schBuild, options.projectPath);
+      if (!projectDir) throw new Error('Cannot locate saved schematic');
+      await validateSource(projectDir, '.esch2');
+      const expected = structuredClone(spec);
+      for (const net of expected.nets) {
+        for (const ref of net.pins) {
+          const key = ref.designator + '.' + ref.pin;
+          const number = schBuild.pinNumbers?.[key];
+          if (!number) throw new Error('Missing pin mapping: ' + key);
+          ref.pin = number;
+        }
+      }
+      for (const comp of expected.components) comp.resolvedPins = undefined;
+      const diff = diffNetlists(expected, parseProtel2(schBuild.netlistRaw));
+      await evidence('netlist-diff', diff);
+      if (!diff.ok) throw new Error('Netlist mismatch: ' + JSON.stringify(diff.summary));
       log(
         `Schematic built: placed=${schBuild.placedCount}, wiredPins=${schBuild.wiredPinCount}, mergedLabels=${schBuild.mergedLabelCount ?? 'N/A'} (-${schBuild.reductionPercent ?? 0}%), directClusters=${schBuild.directWiredClusters ?? 0}, missingPins=${schBuild.missingPins.length}, nc=${schBuild.ncApplied}`,
       );
@@ -186,10 +237,14 @@ export async function runE2EBuild(
         sessionId,
         pcbScript,
         { placementPlan, autoRoute: Boolean(options.autoRoute) },
-        options.autoRoute ? 300_000 : 120_000,
+        options.autoRoute ? 720_000 : 120_000,
       );
-      if (!pcbRes.ok || !pcbRes.value?.ok) {
-        throw new Error(`run-pcb-build.mjs failed: ${pcbRes.error?.message ?? 'unknown error'}`);
+      if (options.runner) await evidence('pcb', pcbRes);
+      if (!pcbRes.ok || !pcbRes.value?.ok || pcbRes.value.missingInPlan.length ||
+          pcbRes.value.totalComps !== placementPlan.placements.length ||
+          pcbRes.value.moved !== placementPlan.placements.length ||
+          (options.autoRoute && (pcbRes.value.drcStrict !== true || pcbRes.value.ratlineCount !== 0))) {
+        throw new Error(`run-pcb-build.mjs failed: ${pcbRes.error?.message ?? JSON.stringify(pcbRes.value)}`);
       }
       pcbBuild = pcbRes.value;
       log(
@@ -202,7 +257,18 @@ export async function runE2EBuild(
 
   const checklist = buildGate2HandoffChecklist(spec);
   const handoffMarkdown = renderGate2HandoffMarkdown(spec, checklist, placementPlan);
-  const sourceProjectDir = await resolveGeneratedProjectDir(sessionResult.schBuild, options.projectPath);
+  const sourceProjectDir = sessionResult.schBuild
+    ? await resolveGeneratedProjectDir(sessionResult.schBuild, options.projectPath) : undefined;
+  if (sessionResult.schBuild && !sourceProjectDir) throw new Error('Cannot locate generated project');
+  let indexFile: string | undefined;
+  if (sourceProjectDir) {
+    await validateSource(sourceProjectDir, '.epcb2');
+    const indexes = (await readdir(sourceProjectDir)).filter((f) => f.endsWith('.eprj3'));
+    if (indexes.length !== 1) throw new Error('Expected one project index');
+    indexFile = indexes[0];
+    const index = await stat(path.join(sourceProjectDir, indexFile));
+    if (!index.isFile() || !index.size) throw new Error('Invalid project index');
+  }
 
   let archivedProjectDir: string | undefined;
   let archivedEprj3File: string | undefined;
@@ -210,17 +276,19 @@ export async function runE2EBuild(
   if (sourceProjectDir && options.archiveDir) {
     const folderName = path.basename(sourceProjectDir);
     const targetSubDir = path.join(options.archiveDir, folderName);
-    await mkdir(targetSubDir, { recursive: true });
-    await cp(sourceProjectDir, targetSubDir, { recursive: true, force: true });
+    await mkdir(options.archiveDir, { recursive: true });
+    if (path.resolve(sourceProjectDir) !== path.resolve(targetSubDir)) {
+      await cp(sourceProjectDir, targetSubDir, { recursive: true, force: false, errorOnExist: true });
+    }
     archivedProjectDir = targetSubDir;
-    const friendly = sessionResult.schBuild?.project?.friendlyName ?? folderName;
-    const candidate = path.join(targetSubDir, `${friendly}.eprj3`);
-    if (await pathExists(candidate)) archivedEprj3File = candidate;
+    archivedEprj3File = path.join(targetSubDir, indexFile!);
+    if (!(await stat(archivedEprj3File)).size) throw new Error('Archived project index empty');
   }
 
   if (options.openGui && (archivedEprj3File ?? sourceProjectDir)) {
-    const targetToOpen = archivedEprj3File ?? sourceProjectDir!;
-    await runner.openProject(targetToOpen, false);
+    const targetToOpen = archivedEprj3File ?? path.join(sourceProjectDir!, indexFile!);
+    const gui = await runner.openProject(targetToOpen, false);
+    if (!gui.ok || !gui.value?.sessionId) throw new Error('GUI handoff failed');
   }
 
   const resolvedProjectPath = archivedEprj3File ?? sourceProjectDir ?? options.projectPath;
